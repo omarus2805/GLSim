@@ -1,0 +1,514 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// LBM D3Q19 stream + BGK collide, IN-PLACE ("AA pattern") with a struct-of-arrays layout.
+//
+//   Memory : ONE copy of the populations (76 B/node) instead of two (152 B/node).
+//   Speed  : f[direction * nNodes + node] -> neighbouring threads (consecutive x) touch
+//            consecutive addresses for every direction (coalesced), work group 32x4x2.
+//
+// Two alternating step types, selected by the uniform `parity` (even steps first):
+//   parity 0 ("local"):     read f[i][x]            -> collide -> write f[i][x] = post[Q(i)]
+//   parity 1 ("neighbour"): read f[op i][x - c_i]   -> collide -> write f[j][x + c_j] = post[j]
+// where Q(i) = op(i) for a fluid neighbour and the wall-reflection source for a solid one.
+// Every population slot is read and written by exactly ONE thread, so there are no races
+// (verified against the two-buffer scheme: bit-identical results, work done in shuffled order).
+//
+// Collision (uniform collisionMode)
+//   0 : plain BGK                                   (stable only down to omega ~ 1.9)
+//   1 : BGK + Smagorinsky subgrid viscosity         local eddy viscosity from the non-equilibrium stress:
+//           tau = 0.5 * (tau0 + sqrt(tau0^2 + 18*sqrt(2) * Cs^2 * |Pi_neq| / rho))
+//   2 : regularized + Smagorinsky                   additionally projects the non-equilibrium part onto
+//           its second-order Hermite content (removes the high-order "ghost" modes that make BGK
+//           blow up at low viscosity). Both use the same stress tensor, so the cost is small.
+//   3 : MRT (+ Smagorinsky)                         multiple relaxation times, d'Humieres et al. 2002 basis.
+//           The 19 populations are mapped to 19 orthogonal moments; the 5 shear-stress moments relax with
+//           the viscous rate (1/tau, locally raised by Smagorinsky when smagCs2 > 0), the 10 other
+//           non-conserved "ghost" moments relax with their own rates (mrtRates / mrtRateM) which do NOT
+//           touch the viscosity, so they can be tuned for stability and for the acoustics. Mass and
+//           momentum are conserved exactly. With every rate equal to omega it is identical to BGK.
+//           Forward transform uses the c <-> -c symmetry (pair sums / differences), the inverse is
+//           M^T N^-1 evaluated as polynomials in c, so no 19x19 matrix is stored.
+// Boundary nodes (inlet / outlet) always use plain BGK.
+//
+// Sponge (acoustic absorber): in the first / last `spongeCells` columns the post-collision populations are relaxed
+//   toward the equilibrium at rho = 1, u = (u_inlet, 0, 0) with a rate that grows quadratically from 0 (inner end)
+//   to `spongeRate` (at the inlet / outlet plane). The velocity inlet and the pressure outlet reflect sound almost
+//   perfectly and the scheme itself damps it only over ~1e5 steps, so without a sponge the pressure waves from the
+//   start-up (and from the body) bounce between the two ends for ever and show up as noise in Cd.
+//   spongeCells = 0 switches it off. It acts after the force has been measured and far from the body.
+//
+// Boundaries
+//   inlet  : velocity inlet by non-equilibrium extrapolation, u = (u_inlet, 0, 0)
+//   outlet : pressure outlet, rho = 1, velocity + non-equilibrium part extrapolated
+//   Both need the post-collision populations of the neighbouring plane (x = 1 / x = NX-2) from
+//   the previous step. In an in-place scheme those slots are being rewritten right now, so
+//   every node of those two planes also stores its post-collision populations in a small
+//   double-buffered snapshot (binding 3) that the boundary nodes read one step later.
+//   walls  : no-slip bounce-back; slipMask selects free-slip walls (bit 1 floor, 2 ceiling,
+//            4 side z=0, 8 side z=NZ-1). The body is always no-slip.
+//   force  : momentum exchange on body links, reduced per work group (see forceAcc).
+//
+// Flags: 0u fluid, 1u inlet, 2u outlet, 3u solid. Population index: s * nNodes + node.
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 2) in;
+
+uniform int   NX;
+uniform int   NY;
+uniform int   NZ;
+uniform float omega;        // 1 / tau
+uniform float u_inlet;      // (ramped) inlet velocity, lattice units
+uniform int   parity;       // 0 = local step, 1 = neighbour step (alternates every time step)
+uniform int   writeMacro;   // 1 = write (rho, u) of every node (only needed on frames that are drawn)
+uniform int   computeForce; // 1 = reduce + accumulate the body force this step
+uniform int   stepTag;      // written back into forceAcc[3] so the host can verify THIS dispatch ran
+uniform int   slipMask;     // free-slip walls, see header
+uniform int   collisionMode;// 0 BGK, 1 BGK + Smagorinsky, 2 regularized + Smagorinsky, 3 MRT (+ Smagorinsky)
+uniform float smagCs2;      // Smagorinsky constant squared (Cs^2)
+uniform int   spongeCells;  // length of the absorbing layer at inlet and outlet, in cells (0 = off)
+uniform float spongeRate;   // relaxation rate at the inlet / outlet plane (0.05 - 0.2)
+uniform vec4  mrtRates;     // MRT ghost rates (s_e bulk, s_eps, s_q, s_pi), each in (0, 2)
+uniform float mrtRateM;     // MRT ghost rate of the three third-order m_x, m_y, m_z moments
+uniform float uLimit;       // stability guard: cap on |u| (lattice units, ~0.25). Only nodes that already diverged are touched
+
+const uint FLUID  = 0u;
+const uint INLET  = 1u;
+const uint OUTLET = 2u;
+const uint SOLID  = 3u;
+const float RHO_MIN = 0.2;   // below this a node's density has collapsed (physical range is ~0.9 - 1.1): treated as diverged
+
+const ivec3 c[19] = ivec3[19](
+    ivec3( 0,  0,  0),
+    ivec3( 1,  0,  0), ivec3(-1,  0,  0),
+    ivec3( 0,  1,  0), ivec3( 0, -1,  0),
+    ivec3( 0,  0,  1), ivec3( 0,  0, -1),
+    ivec3( 1,  1,  0), ivec3(-1, -1,  0),
+    ivec3( 1, -1,  0), ivec3(-1,  1,  0),
+    ivec3( 1,  0,  1), ivec3(-1,  0, -1),
+    ivec3( 1,  0, -1), ivec3(-1,  0,  1),
+    ivec3( 0,  1,  1), ivec3( 0, -1, -1),
+    ivec3( 0,  1, -1), ivec3( 0, -1,  1)
+);
+
+const float w[19] = float[19](
+    1.0 / 3.0,
+    1.0 / 18.0, 1.0 / 18.0, 1.0 / 18.0, 1.0 / 18.0, 1.0 / 18.0, 1.0 / 18.0,
+    1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0,
+    1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0
+);
+
+// opposite direction of each velocity
+const int op[19] = int[19](
+    0,
+    2, 1, 4, 3, 6, 5,
+    8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 18, 17
+);
+
+// direction with the y (resp. z) component of c[i] reversed - specular reflection at a free-slip wall
+const int mirY[19] = int[19](0, 1, 2, 4, 3, 5, 6, 9, 10, 7, 8, 11, 12, 13, 14, 18, 17, 16, 15);
+const int mirZ[19] = int[19](0, 1, 2, 3, 4, 6, 5, 7, 8, 9, 10, 13, 14, 11, 12, 17, 18, 15, 16);
+
+layout(std430, binding = 1) readonly  buffer FlagBuffer  { uint  flags[];  };
+layout(std430, binding = 2)           buffer FBuffer     { float f[];      };   // populations, in place
+layout(std430, binding = 3)           buffer BcBuffer    { float bc[];     };   // boundary-plane snapshots
+layout(std430, binding = 4) writeonly buffer MacroBuffer { vec4  macro[];  };   // (rho, ux, uy, uz)
+// forceAcc[0..2] = fixed-point force, [3] = step tag, [4] = number of work groups whose force was NaN/Inf
+layout(std430, binding = 6)           buffer ForceBuffer { int   forceAcc[8]; };
+
+const float FORCE_SCALE = 1048576.0;   // 2^20, must match LBMSolver.h
+shared vec3 sh_force[256];             // 32*4*2 work group
+
+int gN;     // number of nodes
+int gNYZ;   // NY * NZ
+
+int nodeOf(ivec3 p) { return (p.z * NY + p.y) * NX + p.x; }
+int fi(int s, int node) { return s * gN + node; }
+// snapshot slot: parity buffer (0/1), plane (0 = x=1 for the inlet, 1 = x=NX-2 for the outlet), direction, (y,z) index
+int bcIndex(int par, int plane, int s, int yz) { return ((par * 2 + plane) * 19 + s) * gNYZ + yz; }
+
+bool inDomain(ivec3 p) { return all(greaterThanEqual(p, ivec3(0))) && all(lessThan(p, ivec3(NX, NY, NZ))); }
+bool fluidAt(ivec3 p)  { return inDomain(p) && flags[nodeOf(p)] != SOLID; }
+
+// ---------------------------------------------------------------------------
+// D3Q19 MRT collision (d'Humieres, Ginzburg, Krafczyk, Lallemand, Luo 2002).
+// Moments (all orthogonal):  rho | e eps | jx qx jy qy jz qz | 3pxx 3pixx pww piww | pxy pyz pxz | mx my mz
+//   rho, j conserved (rate 0).  3pxx, pww, pxy, pyz, pxz = shear stress  -> rate sNu (sets the viscosity).
+//   e                = bulk viscosity  nu_b = 2/9 (1/s_e - 1/2)   (s_e < omega damps sound -> less ramp ringing)
+//   eps, q, pi, m    = ghost moments, no hydrodynamic effect, free rates for stability.
+// Equilibria are the moments of the usual quadratic f_eq, with j = rho u (compressible form, as in BGK above).
+// Basis norms N_k = sum_i M_ki^2: e 2394, eps 252, q 40, 3pxx 36, 3pixx 72, pww 12, piww 24, pxy/pyz/pxz 4, m 8.
+// post_i = f_i - sum_k M_ki (s_k (m_k - m_k^eq)) / N_k
+// ---------------------------------------------------------------------------
+void collideMRT(in float fs[19], float rho, vec3 u, out float post[19])
+{
+    // pair sums S (even moments) and differences d (odd moments); direction numbering as in c[]
+    float Sx = fs[1] + fs[2],  Sy = fs[3] + fs[4],  Sz = fs[5] + fs[6];
+    float Dxyp = fs[7]  + fs[8],  Dxym = fs[9]  + fs[10];     // (1,1,0) pair, (1,-1,0) pair
+    float Dxzp = fs[11] + fs[12], Dxzm = fs[13] + fs[14];     // (1,0,1) pair, (1,0,-1) pair
+    float Dyzp = fs[15] + fs[16], Dyzm = fs[17] + fs[18];     // (0,1,1) pair, (0,1,-1) pair
+    float dx = fs[1] - fs[2],  dy = fs[3] - fs[4],  dz = fs[5] - fs[6];
+    float exyp = fs[7]  - fs[8],  exym = fs[9]  - fs[10];
+    float exzp = fs[11] - fs[12], exzm = fs[13] - fs[14];
+    float eyzp = fs[15] - fs[16], eyzm = fs[17] - fs[18];
+
+    float Sxy = Dxyp + Dxym, Sxz = Dxzp + Dxzm, Syz = Dyzp + Dyzm;
+    float Sa  = Sx + Sy + Sz;            // sum over the 6 axis directions
+    float Sd  = Sxy + Sxz + Syz;         // sum over the 12 diagonal directions
+
+    // ---- moments ----
+    float m_e    = -30.0 * fs[0] - 11.0 * Sa + 8.0 * Sd;
+    float m_eps  =  12.0 * fs[0] -  4.0 * Sa +       Sd;
+    float m_pxx  = 2.0 * Sx - Sy - Sz + Sxy + Sxz - 2.0 * Syz;
+    float m_pixx = -2.0 * (2.0 * Sx - Sy - Sz) + Sxy + Sxz - 2.0 * Syz;
+    float m_pww  = Sy - Sz + Sxy - Sxz;
+    float m_piww = -2.0 * (Sy - Sz) + Sxy - Sxz;
+    float m_pxy  = Dxyp - Dxym;
+    float m_pyz  = Dyzp - Dyzm;
+    float m_pxz  = Dxzp - Dxzm;
+    float m_qx   = -4.0 * dx + exyp + exym + exzp + exzm;
+    float m_qy   = -4.0 * dy + exyp - exym + eyzp + eyzm;
+    float m_qz   = -4.0 * dz + exzp - exzm + eyzp - eyzm;
+    float m_mx   = (exyp + exym) - (exzp + exzm);
+    float m_my   = -(exyp - exym) + (eyzp + eyzm);
+    float m_mz   = (exzp - exzm) - (eyzp - eyzm);
+
+    // ---- equilibrium moments (j = rho u) ----
+    float usq   = dot(u, u);
+    float q_pxx = rho * (3.0 * u.x * u.x - usq);
+    float q_pww = rho * (u.y * u.y - u.z * u.z);
+    float q_pxy = rho * u.x * u.y, q_pyz = rho * u.y * u.z, q_pxz = rho * u.x * u.z;
+    float n_e   = m_e - rho * (-11.0 + 19.0 * usq);                // non-equilibrium parts
+    float n_pxx = m_pxx - q_pxx,  n_pww = m_pww - q_pww;
+    float n_pxy = m_pxy - q_pxy,  n_pyz = m_pyz - q_pyz,  n_pxz = m_pxz - q_pxz;
+
+    // ---- shear relaxation rate, optionally raised by Smagorinsky ----
+    float sNu = omega;
+    if (smagCs2 > 0.0) {
+        // Pi_neq recovered from the moments (identical to sum_i c_i c_i (f_i - f_i^eq))
+        float tr  = n_e * (1.0 / 19.0);
+        float pxx = (n_pxx + tr) * (1.0 / 3.0);
+        float rst = tr - pxx;
+        float pyy = 0.5 * (rst + n_pww);
+        float pzz = 0.5 * (rst - n_pww);
+        float pn  = sqrt(pxx * pxx + pyy * pyy + pzz * pzz + 2.0 * (n_pxy * n_pxy + n_pxz * n_pxz + n_pyz * n_pyz));
+        float tau0 = 1.0 / omega;
+        float tau  = 0.5 * (tau0 + sqrt(tau0 * tau0 + 25.455844 * smagCs2 * pn / max(rho, 0.00001)));   // 18*sqrt(2)
+        sNu = 1.0 / tau;
+    }
+
+    // ---- relax: a_k = s_k (m_k - m_k^eq) / N_k ----
+    float a_e    = mrtRates.x * n_e * (1.0 / 2394.0);
+    float a_eps  = mrtRates.y * (m_eps - rho * (3.0 - 5.5 * usq)) * (1.0 / 252.0);
+    float a_qx   = mrtRates.z * (m_qx + (2.0 / 3.0) * rho * u.x) * 0.025;
+    float a_qy   = mrtRates.z * (m_qy + (2.0 / 3.0) * rho * u.y) * 0.025;
+    float a_qz   = mrtRates.z * (m_qz + (2.0 / 3.0) * rho * u.z) * 0.025;
+    float a_pxx  = sNu * n_pxx * (1.0 / 36.0);
+    float a_pixx = mrtRates.w * (m_pixx + 0.5 * q_pxx) * (1.0 / 72.0);
+    float a_pww  = sNu * n_pww * (1.0 / 12.0);
+    float a_piww = mrtRates.w * (m_piww + 0.5 * q_pww) * (1.0 / 24.0);
+    float a_pxy  = sNu * n_pxy * 0.25;
+    float a_pyz  = sNu * n_pyz * 0.25;
+    float a_pxz  = sNu * n_pxz * 0.25;
+    float a_mx   = mrtRateM * m_mx * 0.125;
+    float a_my   = mrtRateM * m_my * 0.125;
+    float a_mz   = mrtRateM * m_mz * 0.125;
+
+    // ---- back to populations: sum_k a_k * (basis polynomial k evaluated at c_i) ----
+    for (int i = 0; i < 19; ++i) {
+        float x = float(c[i].x), y = float(c[i].y), z = float(c[i].z);
+        float cc = x * x + y * y + z * z;
+        float p3 = 3.0 * cc - 5.0;
+        float xx = 3.0 * x * x - cc;                 // 3 cx^2 - c^2
+        float yz = y * y - z * z;                    // cy^2 - cz^2
+        float corr = a_e   * (19.0 * cc - 30.0)
+                   + a_eps * 0.5 * (21.0 * cc * cc - 53.0 * cc + 24.0)
+                   + (5.0 * cc - 9.0) * (a_qx * x + a_qy * y + a_qz * z)
+                   + xx * (a_pxx + p3 * a_pixx)
+                   + yz * (a_pww + p3 * a_piww)
+                   + a_pxy * x * y + a_pyz * y * z + a_pxz * x * z
+                   + a_mx * yz * x + a_my * (z * z - x * x) * y + a_mz * (x * x - y * y) * z;
+        post[i] = fs[i] - corr;
+    }
+}
+
+// Full stream + collide for one node. `force` = momentum-exchange force on the body from this node.
+void processNode(ivec3 gid, out vec3 force)
+{
+    force = vec3(0.0);
+
+    const int node = nodeOf(gid);
+    const uint flag = flags[node];
+    if (flag == SOLID) return;
+
+    // ---- classify the 18 links ------------------------------------------------------------
+    // fromSolid bit i : neighbour x - c_i is solid or outside the domain (reflection at read time)
+    // bodyBit   bit i : ... and it is the car body (no-slip, counted in the force)
+    // toFluid   bit i : target x + c_i is a fluid-type node (population is pushed there)
+    // Q[i]            : which post-collision population is stored for a solid link i
+    ivec3 dims = ivec3(NX, NY, NZ);
+    uint fromSolid = 0u, bodyBit = 0u, toFluid = 0u;
+    int  Q[19];
+    for (int i = 0; i < 19; ++i) {
+        ivec3 nbr = gid - c[i];
+        bool outside = any(lessThan(nbr, ivec3(0))) || any(greaterThanEqual(nbr, dims));
+        bool solidN  = !outside && (flags[nodeOf(nbr)] == SOLID);
+        Q[i] = op[i];                                              // no-slip: reversed population
+        if (outside || solidN) {
+            fromSolid |= 1u << uint(i);
+            if (!outside) {
+                bool body = solidN && nbr.y > 0 && nbr.y < NY - 1 && nbr.z > 0 && nbr.z < NZ - 1;
+                if (body) {
+                    bodyBit |= 1u << uint(i);
+                }
+                else if (slipMask != 0) {
+                    // domain wall: free-slip if every wall plane this neighbour lies on is selected in slipMask
+                    bool tY = (nbr.y == 0) || (nbr.y == NY - 1);
+                    bool tZ = (nbr.z == 0) || (nbr.z == NZ - 1);
+                    bool sY = (nbr.y == 0 && (slipMask & 1) != 0) || (nbr.y == NY - 1 && (slipMask & 2) != 0);
+                    bool sZ = (nbr.z == 0 && (slipMask & 4) != 0) || (nbr.z == NZ - 1 && (slipMask & 8) != 0);
+                    if ((tY || tZ) && (!tY || sY) && (!tZ || sZ)) {
+                        if (tY && tZ) Q[i] = mirY[mirZ[i]];
+                        else if (tY)  Q[i] = mirY[i];
+                        else          Q[i] = mirZ[i];
+                    }
+                }
+            }
+        }
+        if (fluidAt(gid + c[i])) toFluid |= 1u << uint(i);
+    }
+
+    // ---- gather -> collide ----------------------------------------------------------------
+    float post[19];
+    vec4  mac;
+    float lrho = 1.0;            // density / velocity this node was collided with (used by the positivity guard below)
+    vec3  lu   = vec3(0.0);
+    bool  guarded = false;       // |u| had to be capped
+    const int yz = gid.z * NY + gid.y;
+    const int prevPar = 1 - parity;
+
+    if (flag == INLET || flag == OUTLET) {
+        // boundary node: populations come from the snapshot of the neighbouring plane (previous step)
+        const int plane = (flag == INLET) ? 0 : 1;
+        float nb[19];
+        float rn = 0.0;
+        vec3  m  = vec3(0.0);
+        for (int s = 0; s < 19; ++s) {
+            nb[s] = bc[bcIndex(prevPar, plane, s, yz)];
+            rn += nb[s];
+            m  += nb[s] * vec3(c[s]);
+        }
+        vec3 un = (rn > 0.00001) ? m / rn : vec3(0.0);
+        { float um = length(un); if (um > uLimit) { un *= uLimit / um; guarded = true; } }   // the outlet extrapolates this: a bad neighbour must not be copied
+
+        if (flag == INLET) {
+            // velocity inlet: rho + non-equilibrium part from the neighbour, u = (u_inlet, 0, 0)
+            vec3  ui   = vec3(u_inlet, 0.0, 0.0);
+            float usqN = dot(un, un);
+            float usqI = dot(ui, ui);
+            for (int i = 0; i < 19; ++i) {
+                float cuN  = dot(vec3(c[i]), un);
+                float cuI  = dot(vec3(c[i]), ui);
+                float feqN = w[i] * rn * (1.0 + 3.0 * cuN + 4.5 * cuN * cuN - 1.5 * usqN);
+                float feqI = w[i] * rn * (1.0 + 3.0 * cuI + 4.5 * cuI * cuI - 1.5 * usqI);
+                float fsi  = feqI + (nb[i] - feqN);
+                post[i] = fsi - omega * (fsi - feqI);
+            }
+            mac = vec4(rn, ui);
+            lrho = rn; lu = ui;
+        }
+        else {
+            // pressure outlet: rho = 1, velocity + non-equilibrium part from the neighbour
+            float usq = dot(un, un);
+            for (int i = 0; i < 19; ++i) {
+                float cu = dot(vec3(c[i]), un);
+                float sf = 1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * usq;
+                float feqN = w[i] * rn * sf;
+                float feqO = w[i] * sf;
+                float fsi  = feqO + (nb[i] - feqN);
+                post[i] = fsi - omega * (fsi - feqO);
+            }
+            mac = vec4(1.0, un);
+            lrho = 1.0; lu = un;
+        }
+    }
+    else {
+        float fs[19];
+        if (parity == 0) {
+            for (int i = 0; i < 19; ++i)
+                fs[i] = f[fi(i, node)];
+        }
+        else {
+            for (int i = 0; i < 19; ++i) {
+                if ((fromSolid & (1u << uint(i))) != 0u)
+                    fs[i] = f[fi(i, node)];                                  // reflected population left here by the previous step
+                else
+                    fs[i] = f[fi(op[i], nodeOf(gid - c[i]))];                // post-collision population of the upstream neighbour
+            }
+        }
+
+        // momentum exchange on body links: fs[i] is the population that was heading into the body
+        for (int i = 0; i < 19; ++i)
+            if ((bodyBit & (1u << uint(i))) != 0u)
+                force += 2.0 * (fs[i] - w[op[i]]) * vec3(c[op[i]]);
+
+        float rho = 0.0;
+        for (int i = 0; i < 19; ++i) rho += fs[i];
+        vec3 u = vec3(0.0);
+        for (int i = 0; i < 19; ++i) u += fs[i] * vec3(c[i]);
+        if (rho > 0.00001) u /= rho;
+        { float um = length(u); if (um > uLimit) { u *= uLimit / um; guarded = true; } }     // |u| far outside the low-Mach range: the node has diverged
+
+        float usqr = dot(u, u);
+        if (collisionMode == 3) {
+            collideMRT(fs, rho, u, post);
+        }
+        else if (collisionMode == 0) {
+            for (int i = 0; i < 19; ++i) {
+                float cu  = dot(vec3(c[i]), u);
+                float feq = w[i] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * usqr);
+                post[i] = fs[i] - omega * (fs[i] - feq);
+            }
+        }
+        else {
+            // non-equilibrium momentum flux  Pi = sum_i c_i c_i (f_i - f_i^eq)
+            float feq[19];
+            float pxx = 0.0, pyy = 0.0, pzz = 0.0, pxy = 0.0, pxz = 0.0, pyz = 0.0;
+            for (int i = 0; i < 19; ++i) {
+                float cu = dot(vec3(c[i]), u);
+                feq[i] = w[i] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * usqr);
+                float ne = fs[i] - feq[i];
+                float cx = float(c[i].x), cy = float(c[i].y), cz = float(c[i].z);
+                pxx += cx * cx * ne;  pyy += cy * cy * ne;  pzz += cz * cz * ne;
+                pxy += cx * cy * ne;  pxz += cx * cz * ne;  pyz += cy * cz * ne;
+            }
+            float pn   = sqrt(pxx * pxx + pyy * pyy + pzz * pzz + 2.0 * (pxy * pxy + pxz * pxz + pyz * pyz));
+            float tau0 = 1.0 / omega;
+            float tau  = 0.5 * (tau0 + sqrt(tau0 * tau0 + 25.455844 * smagCs2 * pn / max(rho, 0.00001)));   // 18*sqrt(2)
+            float we   = 1.0 / tau;                                                                          // local relaxation rate
+            if (collisionMode == 1) {
+                for (int i = 0; i < 19; ++i)
+                    post[i] = fs[i] - we * (fs[i] - feq[i]);
+            }
+            else {
+                float tr = (pxx + pyy + pzz) * (1.0 / 3.0);
+                for (int i = 0; i < 19; ++i) {
+                    float cx = float(c[i].x), cy = float(c[i].y), cz = float(c[i].z);
+                    float q  = cx * cx * pxx + cy * cy * pyy + cz * cz * pzz
+                             + 2.0 * (cx * cy * pxy + cx * cz * pxz + cy * cz * pyz) - tr;
+                    post[i] = feq[i] + (1.0 - we) * (4.5 * w[i] * q);                       // regularized non-equilibrium part
+                }
+            }
+        }
+        // acoustic sponge near the inlet / outlet: relax toward rho = 1, u = (u_inlet, 0, 0)
+        if (spongeCells > 0) {
+            int d = min(gid.x, NX - 1 - gid.x);              // cells from the nearest inlet / outlet plane
+            if (d < spongeCells) {
+                float s     = 1.0 - float(d) / float(spongeCells);
+                float sigma = spongeRate * s * s;
+                float u0sq  = u_inlet * u_inlet;
+                for (int i = 0; i < 19; ++i) {
+                    float cu  = float(c[i].x) * u_inlet;
+                    float feq0 = w[i] * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * u0sq);
+                    post[i] += sigma * (feq0 - post[i]);
+                }
+            }
+        }
+        mac = vec4(rho, u);
+        lrho = rho; lu = u;
+    }
+
+    // ---- positivity guard ------------------------------------------------------------------
+    // At low viscosity the quadratic equilibrium + a high-order collision can overshoot and produce a NEGATIVE population,
+    // which then feeds on itself (negative rho -> negative 'rho' in the Smagorinsky / equilibrium -> blow-up). Where that happens
+    // (or the density collapsed), the post-collision state is moved toward the local equilibrium by exactly the amount that makes
+    // every population >= 0 (a convex combination: mass is conserved, only the non-equilibrium part is damped). Fluid that is
+    // behaving is never touched. computeForce steps count the corrected nodes in forceAcc[5] (reported as [limiter]).
+    {
+        float pmin = post[0];
+        for (int i = 1; i < 19; ++i) pmin = min(pmin, post[i]);
+        const bool bad = !(pmin >= 0.0) || !(lrho > RHO_MIN);          // negative, NaN, or collapsed density
+        if ((bad || guarded) && computeForce != 0) atomicAdd(forceAcc[5], 1);
+        if (bad) {
+            const float rhoC = max(lrho, RHO_MIN);
+            const float usq  = dot(lu, lu);
+            float feqv[19];
+            float lam = 1.0;
+            for (int i = 0; i < 19; ++i) {
+                const float cu = dot(vec3(c[i]), lu);
+                feqv[i] = w[i] * rhoC * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * usq);
+                if (!(post[i] >= 0.0))
+                    lam = (post[i] < 0.0) ? min(lam, feqv[i] / (feqv[i] - post[i])) : 0.0;    // NaN -> full reset
+            }
+            if (!(lrho > RHO_MIN)) lam = 0.0;
+            lam *= 0.95;                                                // keep a margin so the result is strictly positive
+            for (int i = 0; i < 19; ++i)
+                post[i] = (lam > 0.0) ? feqv[i] + lam * (post[i] - feqv[i]) : feqv[i];
+        }
+    }
+
+    // ---- store ----------------------------------------------------------------------------
+    if (parity == 0) {
+        // local: slot i receives the population that will arrive as "i" next step
+        for (int i = 0; i < 19; ++i)
+            f[fi(i, node)] = post[((fromSolid & (1u << uint(i))) != 0u) ? Q[i] : op[i]];
+    }
+    else {
+        // neighbour: push to the downstream nodes, and keep the reflected populations for solid links
+        for (int j = 0; j < 19; ++j)
+            if ((toFluid & (1u << uint(j))) != 0u)
+                f[fi(j, nodeOf(gid + c[j]))] = post[j];
+        for (int i = 0; i < 19; ++i)
+            if ((fromSolid & (1u << uint(i))) != 0u)
+                f[fi(i, node)] = post[Q[i]];
+    }
+
+    // ---- boundary-plane snapshots for the next step ----------------------------------------
+    if (gid.x == 1)
+        for (int s = 0; s < 19; ++s) bc[bcIndex(parity, 0, s, yz)] = post[s];
+    if (gid.x == NX - 2)
+        for (int s = 0; s < 19; ++s) bc[bcIndex(parity, 1, s, yz)] = post[s];
+
+    if (writeMacro != 0)
+        macro[node] = mac;
+}
+
+void main()
+{
+    ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
+    gN   = NX * NY * NZ;
+    gNYZ = NY * NZ;
+    vec3  force = vec3(0.0);
+
+    // no early return: every thread must reach the barriers below
+    if (gid.x < NX && gid.y < NY && gid.z < NZ)
+        processNode(gid, force);
+
+    if (computeForce != 0) {
+        const uint lid = gl_LocalInvocationIndex;
+        sh_force[lid] = force;
+        memoryBarrierShared();
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (lid < s) sh_force[lid] += sh_force[lid + s];
+            memoryBarrierShared();
+            barrier();
+        }
+        if (lid == 0u) {
+            vec3 t = sh_force[0];
+            // converting NaN/Inf to int is undefined (usually 0), which would silently drop this
+            // group's force; count it instead so the host can stop and report
+            if (any(isnan(t)) || any(isinf(t))) {
+                atomicAdd(forceAcc[4], 1);
+            }
+            else if (t != vec3(0.0)) {
+                atomicAdd(forceAcc[0], int(round(t.x * FORCE_SCALE)));
+                atomicAdd(forceAcc[1], int(round(t.y * FORCE_SCALE)));
+                atomicAdd(forceAcc[2], int(round(t.z * FORCE_SCALE)));
+            }
+        }
+        // proof that this dispatch executed: one thread stamps the step tag
+        if (gl_GlobalInvocationID == uvec3(0u))
+            forceAcc[3] = stepTag;
+    }
+}
