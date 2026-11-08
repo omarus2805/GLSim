@@ -1,0 +1,37 @@
+# Build directories
+build/
+out/
+x64/
+Debug/
+Release/
+
+# Visual Studio
+*.sln
+.vs/
+*.vcxproj
+*.vcxproj.user
+*.vcxproj.filters
+OpenGLTest.vcxproj.filters.txt
+*.suo
+*.user
+ipch/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake-build-*/
+
+# Compiled objects
+*.o
+*.obj
+*.pch
+
+# Binaries
+*.exe
+*.dll
+*.so
+*.dylib
+
+#Misc
+Libraries/
+models/car/car.fbx

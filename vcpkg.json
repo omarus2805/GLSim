@@ -1,0 +1,11 @@
+{
+  "name": "d3q19lbm",
+  "version": "0.1.0",
+  "dependencies": [
+    "glfw3",
+    "glm",
+    "glad",
+    "stb",
+    "assimp"
+  ]
+}
