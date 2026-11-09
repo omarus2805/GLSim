@@ -6,6 +6,13 @@
     "glm",
     "glad",
     "stb",
-    "assimp"
+    "assimp",
+    {
+      "name": "imgui",
+      "features": [
+        "glfw-binding",
+        "opengl3-binding"
+      ]
+    }
   ]
 }

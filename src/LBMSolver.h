@@ -1,7 +1,6 @@
 // ---------------------------------------------------------------------------
 // LBMSolver.h
-// Runs lbm_step
-// (D3Q19 in-place "AA" stream + BGK collide, struct-of-arrays) on the
+// Runs lbm_step.comp (D3Q19 in-place "AA" stream + BGK collide, struct-of-arrays) on the
 // buffers that LBMGrid::Build() already created, and measures the aerodynamic force on
 // the car body (momentum-exchange method) -> Cd, Cl, Cs.
 //

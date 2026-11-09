@@ -37,9 +37,9 @@
 #include "Voxelizer.h"
 
 struct GPUVoxelizeParams : VoxelizeParams {
-    std::string vertPath = "shaders/voxelize.vert";
-    std::string geomPath = "shaders/voxelize.geom";
-    std::string fragPath = "shaders/voxelize.frag";
+    std::string vertPath = "voxelize.vert";
+    std::string geomPath = "voxelize.geom";
+    std::string fragPath = "voxelize.frag";
     // Uses GL_NV_conservative_raster when the driver offers it (fewer holes).
     bool useConservativeRaster = true;
 };

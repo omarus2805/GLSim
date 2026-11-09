@@ -15,14 +15,52 @@ namespace fs = std::filesystem;
 #include "LBMGrid.h"
 #include "LBMSolver.h"
 #include "LBMVisualizer.h"
+#include "SimConfig.h"
 #include <cstdio>
+#include <cmath>
 #include <algorithm>
+#include <string>
 
 const unsigned int width = 800;
 const unsigned int height = 800;
 
-int main()
+// Usage:  SimGL [--config run.ini] [--root <project dir>] [--out <results dir>]
+// The launcher (SimLauncher) starts this program with those arguments. Without arguments the built-in "sphere Re~20" preset is run.
+int main(int argc, char** argv)
 {
+	std::setvbuf(stdout, nullptr, _IONBF, 0);       // the launcher reads our output through a pipe: never hold lines back
+
+	// ---- run configuration ----
+	fs::path cfgPath, rootDir, outDir;
+	for (int i = 1; i < argc; ++i) {
+		const std::string a = argv[i];
+		if (a == "--config" && i + 1 < argc) cfgPath = argv[++i];
+		else if (a == "--root" && i + 1 < argc) rootDir = argv[++i];
+		else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
+	}
+	simcfg::SimConfig cfg = simcfg::builtinPresets()[1];
+	if (!cfgPath.empty() && !simcfg::SimConfig::load(cfgPath, cfg)) {
+		std::cout << "[SIM] cannot read the config file " << cfgPath.string() << std::endl;
+		return -1;
+	}
+	// Project root = the folder holding models/ and shaders/. Found by searching upward from the working directory (Visual Studio starts
+	// the program in the project folder) and from the executable, unless the launcher passed --root. Everything (shaders, models, results)
+	// is then resolved relative to it, so the program works wherever it is started from.
+	if (rootDir.empty()) rootDir = simcfg::findProjectRoot(fs::current_path());
+	if (rootDir.empty() && argc > 0) rootDir = simcfg::findProjectRoot(fs::absolute(fs::path(argv[0])).parent_path());
+	if (rootDir.empty()) {
+		std::cout << "[SIM] cannot find the project root: no folder containing both models/ and shaders/ above " << fs::current_path().string()
+			<< " (start with --root <folder> or run it from inside the project)" << std::endl;
+		return -1;
+	}
+	{ std::error_code ec; fs::current_path(rootDir, ec); }
+	std::cout << "[config] project root: " << rootDir.string() << std::endl;
+	std::cout << "[preset] " << cfg.name << std::endl;
+	std::cout << "[config] " << cfg.carCells << " cells, margins up/down/side/above " << cfg.upstream << "/" << cfg.downstream << "/" << cfg.side << "/" << cfg.above
+		<< ", gap " << cfg.groundGap << ", walls " << cfg.slipMask << ", u " << cfg.uInlet << ", omega " << cfg.omega << " (Re ~ " << cfg.Re() << ")"
+		<< ", collision " << LBMSolver::CollisionName(cfg.collision) << " Cs " << cfg.smagorinskyCs << (cfg.mrtMagic ? " magic" : "")
+		<< ", model " << cfg.model << std::endl;
+
 	glfwInit();
 
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
@@ -70,17 +108,39 @@ int main()
 	// Optional: make lines a bit thicker
 	glLineWidth(1.5f);
 
-	// Path logic for loading the model
-	fs::path parent = fs::current_path().parent_path();
-	fs::path modelRel = "OpenGLTest/models/car/car.fbx";
-	fs::path fullPath = (parent / modelRel).make_preferred();
-
+	// Model: path from the config, relative to the project root (models/...)
+	fs::path fullPath = fs::path(cfg.model).is_absolute() ? fs::path(cfg.model) : rootDir / cfg.model;
+	fullPath = fullPath.make_preferred();
+	{
+		std::error_code ec;
+		std::cout << "[config] working directory: " << fs::current_path(ec).string() << std::endl;
+		std::cout << "[config] model file: " << fullPath.string() << std::endl;
+		if (!fs::is_regular_file(fullPath, ec)) {
+			std::cout << "[SIM] model not found: " << fullPath.string() << (fs::is_directory(fullPath, ec) ? "  (that is a folder, not a file)" : "")
+				<< "\n[SIM] check the 'model =' line of the preset (path relative to " << rootDir.string() << ") or pick the file in the launcher" << std::endl;
+			glfwTerminate();
+			return -1;
+		}
+		std::cout << "[config] model file found (" << fs::file_size(fullPath, ec) << " bytes), importing..." << std::endl;
+	}
 	Model model(fullPath.string().c_str());
+	if (model.mesh_list.empty()) {
+		std::cout << "[SIM] the file was found but the importer produced no meshes. Look for an importer error printed just above; "
+			"the file may be corrupt, in an unsupported format/version, or its textures may be missing." << std::endl;
+		glfwTerminate();
+		return -1;
+	}
+	{
+		size_t tris = 0; for (const auto& m : model.mesh_list) tris += m.vert_indices.size() / 3;
+		std::cout << "[config] model loaded: " << model.mesh_list.size() << " meshes, " << tris << " triangles" << std::endl;
+	}
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
 	// Model matrix (moved out of the loop so the voxelizer uses the same transform)
-	glm::mat4 modelMatrix = glm::mat4(1.0f);
+	glm::mat4 modelMatrix = glm::rotate(glm::mat4(1.0f), glm::radians(cfg.rotZ), glm::vec3(0.0f, 0.0f, 1.0f))
+		* glm::rotate(glm::mat4(1.0f), glm::radians(cfg.rotY), glm::vec3(0.0f, 1.0f, 0.0f))
+		* glm::rotate(glm::mat4(1.0f), glm::radians(cfg.rotX), glm::vec3(1.0f, 0.0f, 0.0f));
 
 	// ------------------------------------------------------------------
 	// GPU-Accelerated LBM Grid Build
@@ -88,71 +148,31 @@ int main()
 	//   2. Dispatch gridgen.comp -> flags + equilibrium populations on the GPU
 	// ------------------------------------------------------------------
 	// ------------------------------------------------------------------
-	// RUN PRESETS - change ONE number (presetIndex); everything else follows from it.
-	//   0  sphere, Re ~ 7     validation: reference Cd ~ 5.45   (point the model path above at a sphere mesh)
-	//   1  sphere, Re ~ 20    validation: reference Cd ~ 2.69   (same; Turton-Levenspiel 2.687. Schiller-Naumann gives 2.60)
-	//                         Presets 0 and 1 run pure MRT with the "magic" wall rates (no LES, wall at the halfway point).
-	//   2  car, preview       Re ~ 77  balanced, stable          (default)
-	//   3  car, higher Re     Re ~ 170 omega 1.8, less stable - go back to 2 if "[SIM] STOP" appears
-	//   4  sphere, Re ~ 100   validation: reference Cd ~ 1.09 (24 cells, ~7M nodes). Uses the regularized collision.
-	//   5  car, LES           nominal Re ~ 1300 (omega 1.97), EXPERIMENTAL: needs the regularized + Smagorinsky
-	//                         collision (solver default). Plain BGK diverges here; press O to compare.
-	//   6  sphere, Re ~ 20    SAME as 1 but a bigger tunnel (5 body lengths up/side/above, floor gap 100): isolates domain effects
-	//   7-10 sphere, Re ~ 20  resolution study: 16, 24, 32, 40 cells across (omega rescaled so Re stays 20). Plot the Cd error against 1/D.
-	// Re is based on the body length in cells (carCells+1): Re = u_inlet * length / nu,  nu = (1/omega - 0.5)/3
-	// (check the [LBMSolver] body: line - the voxel body spans carCells+1 nodes; if not, recompute omega = 1/(3*u*L/Re + 0.5))
+	// RUN SETTINGS come from the config file (presets/*.preset, edited in SimLauncher). Nothing to change in the code.
 	// ------------------------------------------------------------------
-	struct RunPreset {
-		const char* name;
-		int   carCells;                              // cells along the body's longest dimension
-		float upstream, downstream, side, above;     // margins, in body lengths
-		int   groundGap;                             // cells between the body and the floor
-		int   slipMask;                              // 1 floor, 2 ceiling, 4/8 sides free-slip; 15 = all, 14 = all but the floor
-		float omega;                                 // 1/tau
-		int   rampSteps, avgWindowSteps, stepsPerFrame;
-		int    collision = -1;                       // -1 keep the solver default; 3 = pure MRT + magic wall rates (laminar validation)
-		double cdRef     = 0.0;                      // reference Cd for the [ref] console line (0 = none)
-	};
-	static const RunPreset kPresets[] = {
-		//  name                 cells  up    down  side  above gap slip  omega     ramp  avg   steps/frame
-		{ "sphere Re~7",           20, 3.0f, 6.0f, 3.0f, 3.0f,  60, 15, 1.0526f, 2000, 2000, 10,  3, 5.45 },
-		{ "sphere Re~20",          20, 3.0f, 6.0f, 3.0f, 3.0f,  60, 15, 1.5209f, 2000, 2000, 10,  3, 2.69 },
-		{ "car preview Re~77",     64, 1.5f, 3.0f, 1.0f, 1.0f,   2, 14, 1.6000f, 2000, 3000, 10 },
-		{ "car higher Re~170",     64, 1.5f, 3.0f, 1.0f, 1.0f,   3, 14, 1.8000f, 3000, 3000, 10 },
-		{ "sphere Re~100",         24, 3.0f, 6.0f, 3.0f, 3.0f,  72, 15, 1.8605f, 2500, 2500, 10, -1, 1.09 },
-		{ "car LES Re~1300 (exp.)",64, 1.5f, 3.0f, 1.0f, 1.0f,   3, 14, 1.9700f, 3000, 4000, 10 },
-		// 6: domain test - groundGap must equal 'above' in cells (5 x 20 = 100) or the sphere is off-centre
-		{ "sphere Re~20 big box",  20, 5.0f, 6.0f, 5.0f, 5.0f, 100, 15, 1.5209f, 2000, 2000, 10,  3, 2.69 },
-		// 7-10: resolution study at Re = 20 (nu = u * (carCells+1) / 20; omega = 1 / (3 nu + 0.5)); margins in body lengths, gap = 3 x carCells
-		{ "sphere Re~20 16 cells", 16, 3.0f, 6.0f, 3.0f, 3.0f,  48, 15, 1.5936f, 2000, 2000, 10,  3, 2.69 },
-		{ "sphere Re~20 24 cells", 24, 3.0f, 6.0f, 3.0f, 3.0f,  72, 15, 1.4545f, 3000, 3000, 10,  3, 2.69 },
-		{ "sphere Re~20 32 cells", 32, 3.0f, 6.0f, 3.0f, 3.0f,  96, 15, 1.3378f, 4000, 4000, 10,  3, 2.69 },
-		{ "sphere Re~20 40 cells", 40, 3.0f, 6.0f, 3.0f, 3.0f, 120, 15, 1.2384f, 5000, 5000, 10,  3, 2.69 },
-	};
-	const int presetIndex = 5;
-	const RunPreset& P = kPresets[presetIndex];
-	std::cout << "[preset] " << presetIndex << ": " << P.name << std::endl;
-
 	GPUVoxelizeParams voxParams;
-	voxParams.carCells       = P.carCells;
-	voxParams.upstream       = P.upstream;
-	voxParams.downstream     = P.downstream;
-	voxParams.side           = P.side;
-	voxParams.above          = P.above;
-	voxParams.groundGapCells = P.groundGap;
+	voxParams.carCells = cfg.carCells;
+	voxParams.upstream = cfg.upstream;
+	voxParams.downstream = cfg.downstream;
+	voxParams.side = cfg.side;
+	voxParams.above = cfg.above;
+	voxParams.groundGapCells = cfg.groundGap;
+	voxParams.vertPath = "shaders/voxelize.vert";      // the compute / voxelizer shaders are read directly by path
+	voxParams.geomPath = "shaders/voxelize.geom";
+	voxParams.fragPath = "shaders/voxelize.frag";
 
 	// GPU memory budget for the flow solver. The in-place solver needs about 96 B per node
 	// (populations 76 + flags 4 + moments 16); the grid is coarsened automatically if it would not fit.
 	// Rough guide: 4096 MB -> ~35M nodes, 8192 MB -> ~70M, 16384 MB -> ~140M.
 	// Keep ~25% of your VRAM free for rendering, the voxelizer's temporary texture and the tracers.
-	const size_t vramBudgetMB = 4096;
+	const size_t vramBudgetMB = (size_t)cfg.vramBudgetMB;
 	voxParams.maxNodes = (size_t)((double)vramBudgetMB * 1.0e6 / 115.0);
 
 	VoxelResult voxels = voxelizeModelGPU(model, modelMatrix, voxParams);
 
 	// Fill the inside of the body (cabin, engine bay) when the mesh has holes and the flood fill could not seal it: leaked flow in there
 	// puts forces on inner walls that do not belong to the car's drag. Prints 0 for a sphere or a watertight body.
-	const bool sealBodyCavities = true;
+	const bool sealBodyCavities = cfg.sealCavities;
 	if (voxels.valid() && sealBodyCavities) {
 		const size_t sealed = fillShadowedCavities(voxels.mask, voxels.NX, voxels.NY, voxels.NZ);
 		std::cout << "[Voxelizer] sealed " << sealed << " fluid voxels inside the body (open along no axis)\n";
@@ -160,29 +180,29 @@ int main()
 
 	// Close one-cell slots in the voxelised body (grilles, panel gaps, wheel arches): a single fluid cell between two bounce-back
 	// walls cannot carry a resolved flow and is a common origin of negative populations at high Re. Prints 0 for a sphere.
-	const int closeGapPasses = 2;      // 0 = off; 1 closes 1-cell slots, 2 also 2-cell slots
+	const int closeGapPasses = cfg.closeGapPasses;      // 0 = off; 1 closes 1-cell slots, 2 also 2-cell slots
 	if (voxels.valid() && closeGapPasses > 0) {
 		const size_t added = closeThinFluidGaps(voxels.mask, voxels.NX, voxels.NY, voxels.NZ, closeGapPasses);
 		std::cout << "[Voxelizer] closed " << added << " fluid voxels inside thin slots of the body\n";
 	}
 
 	// Lattice-unit inlet velocity (keep well below ~0.1 for low Mach number)
-	const float uInlet = 0.05f;
+	const float uInlet = cfg.uInlet;
 
 	// true  = the whole tunnel starts in uniform flow at uInlet and the inlet is NOT ramped. Starting at rest and ramping
 	//         the inlet has to accelerate the whole column of fluid, which launches a pressure wave that rings between
 	//         inlet and outlet (period ~ 4 NX / c_s steps) and swamps Cd. false = old behaviour (rest + smootherstep ramp).
-	const bool uniformStart = true;
+	const bool uniformStart = cfg.uniformStart;
 
 	// true = build the SAME tunnel without the body. Use it once to read the clean approach velocity
 	// ([approach] line) that the body would see; Cd is meaningless in this mode.
-	const bool emptyTunnel = false;
+	const bool emptyTunnel = cfg.emptyTunnel;
 
 	// Free-slip domain walls (bit mask): 1 floor, 2 ceiling, 4 side z=0, 8 side z=NZ-1; 0 = all no-slip.
 	//   0  : closed no-slip tunnel (default; strong wall boundary layers at low Re)
 	//   14 : free-slip ceiling + sides, no-slip floor  (open-road style, good for the car)
 	//   15 : everything free-slip                      (sphere / body validation in a centred box)
-	const int slipMask = P.slipMask;     // from the preset
+	const int slipMask = cfg.slipMask;
 
 	LBMGrid        lbmGrid;
 	LBMSolver      solver;
@@ -195,35 +215,35 @@ int main()
 		VoxelResult gridVox = voxels;
 		if (emptyTunnel) std::fill(gridVox.mask.begin(), gridVox.mask.end(), 0u);
 		if (!lbmGrid.Build(gridVox, uniformStart ? uInlet : 0.0f, "shaders/gridgen.comp")) {   // 0: start at rest, the solver ramps u_inlet up
-			std::cout << "LBM grid could not be built (is gridgen.comp next to the executable?)" << std::endl;
+			std::cout << "LBM grid could not be built (is shaders/gridgen.comp there?)" << std::endl;
 			return;
 		}
 		if (!solver.Init(lbmGrid, uInlet, "shaders/lbm_step.comp", uniformStart ? uInlet : 0.0f)) {
-			std::cout << "LBM solver could not be started (is lbm_step.comp next to the executable?)" << std::endl;
+			std::cout << "LBM solver could not be started (is shaders/lbm_step.comp there?)" << std::endl;
 			return;
 		}
-		solver.slipMask       = slipMask;
-		solver.omega          = P.omega;
-		if (P.collision >= 0) {
-			solver.collisionMode = P.collision;
-			if (P.collision == 3) {
-				solver.smagorinskyCs = 0.0f;    // no LES on a laminar case (mode 3 with Cs = 0 is pure MRT)
-				solver.mrtMagic      = true;    // s_q = s_m = 8(2-omega)/(8-omega): wall at the halfway point for any viscosity
-			}
-		}
-		solver.rampSteps      = uniformStart ? 0 : P.rampSteps;
-		solver.avgWindowSteps = P.avgWindowSteps;
+		solver.slipMask = slipMask;
+		solver.omega = cfg.omega;
+		solver.collisionMode = cfg.collision;
+		solver.smagorinskyCs = cfg.smagorinskyCs;
+		solver.mrtMagic = cfg.mrtMagic;        // s_q = s_m = 8(2-omega)/(8-omega): wall at the halfway point for any viscosity
+		solver.uLimit = cfg.uLimit;
+		solver.spongeCells = cfg.spongeCells;
+		solver.spongeRate = cfg.spongeRate;
+		solver.settleBodyLengths = cfg.settleBodyLengths;
+		solver.rampSteps = uniformStart ? 0 : cfg.rampSteps;
+		solver.avgWindowSteps = cfg.avgWindowSteps;
 		solver.SetBody(voxels);             // frontal area for Cd / Cl / Cs
 		if (!vis.Init(lbmGrid, voxels, solver.macroSSBO, uInlet, 400, 600, "shaders/particles.comp"))
-			std::cout << "Visualizer could not be started (is particles.comp next to the executable?)" << std::endl;
-	};
+			std::cout << "Visualizer could not be started (is shaders/particles.comp there?)" << std::endl;
+		};
 	buildSimulation();
 
 	lbmGrid.visible = false;            // the slice + tracers replace the lattice lines (G toggles them)
 
 	bool showModel = true;
 	bool paused = false;
-	int  stepsPerFrame = P.stepsPerFrame;
+	int  stepsPerFrame = cfg.stepsPerFrame;
 	bool keyPrev[GLFW_KEY_LAST + 1] = {};
 	auto keyHit = [&](int key) {
 		bool now = glfwGetKey(window, key) == GLFW_PRESS;
@@ -272,21 +292,27 @@ int main()
 		if (keyHit(GLFW_KEY_C))             vis.showSlice = !vis.showSlice;
 		if (keyHit(GLFW_KEY_X))             vis.CycleAxis();
 		if (keyHit(GLFW_KEY_T))             vis.showParticles = !vis.showParticles;   // off = tracers are neither drawn nor simulated
-		if (keyHit(GLFW_KEY_K))             std::cout << (solver.SaveHistory("cd_history.csv")
-		                                      ? "[main] wrote cd_history.csv\n" : "[main] could not write cd_history.csv\n");
+		if (keyHit(GLFW_KEY_K)) {
+			const std::string csv = (outDir.empty() ? fs::path("cd_history.csv") : outDir / "cd_history.csv").string();
+			std::cout << (solver.SaveHistory(csv) ? "[main] wrote " : "[main] could not write ") << csv << "\n";
+		}
 		if (keyHeld(GLFW_KEY_COMMA))        vis.MoveSlice(-1);
 		if (keyHeld(GLFW_KEY_PERIOD))       vis.MoveSlice(+1);
 		if (keyHit(GLFW_KEY_PAGE_UP))       stepsPerFrame = std::min(64, stepsPerFrame + 1);
 		if (keyHit(GLFW_KEY_PAGE_DOWN))     stepsPerFrame = std::max(1, stepsPerFrame - 1);
 		if (keyHit(GLFW_KEY_EQUAL))         solver.omega = std::min(solver.collisionMode > 0 ? 1.99f : 1.95f, solver.omega + 0.05f);
-		if (keyHit(GLFW_KEY_O))             { solver.collisionMode = (solver.collisionMode + 1) % 4;
-		                                      std::printf("[solver] collision mode %d: %s\n", solver.collisionMode, LBMSolver::CollisionName(solver.collisionMode));
-		                                      if (solver.collisionMode == 3)
-		                                          std::printf("[solver] MRT ghost rates: bulk %.2f eps %.2f q %.2f pi %.2f m %.2f (bulk viscosity %.5f)\n",
-		                                                      solver.mrtRateBulk, solver.mrtRateEps, solver.mrtRateQ, solver.mrtRatePi, solver.mrtRateM,
-		                                                      solver.BulkViscosityMRT()); }
-		if (keyHit(GLFW_KEY_B))             { solver.spongeCells = solver.spongeCells > 0 ? 0 : 40;
-		                                      std::printf("[solver] acoustic sponge %s (%d cells, rate %.2f)\n", solver.spongeCells > 0 ? "ON" : "OFF", solver.spongeCells, solver.spongeRate); }
+		if (keyHit(GLFW_KEY_O)) {
+			solver.collisionMode = (solver.collisionMode + 1) % 4;
+			std::printf("[solver] collision mode %d: %s\n", solver.collisionMode, LBMSolver::CollisionName(solver.collisionMode));
+			if (solver.collisionMode == 3)
+				std::printf("[solver] MRT ghost rates: bulk %.2f eps %.2f q %.2f pi %.2f m %.2f (bulk viscosity %.5f)\n",
+					solver.mrtRateBulk, solver.mrtRateEps, solver.mrtRateQ, solver.mrtRatePi, solver.mrtRateM,
+					solver.BulkViscosityMRT());
+		}
+		if (keyHit(GLFW_KEY_B)) {
+			solver.spongeCells = solver.spongeCells > 0 ? 0 : 40;
+			std::printf("[solver] acoustic sponge %s (%d cells, rate %.2f)\n", solver.spongeCells > 0 ? "ON" : "OFF", solver.spongeCells, solver.spongeRate);
+		}
 		if (keyHit(GLFW_KEY_MINUS))         solver.omega = std::max(0.55f, solver.omega - 0.05f);
 
 		// ---- advance the simulation ----
@@ -345,9 +371,9 @@ int main()
 					std::printf("[sim] step %llu  Re = %.1f (tau %.3f)  inlet u = %.4f (ramping)\n",
 						(unsigned long long)solver.stepCount, solver.Re(), solver.Tau(), solver.CurrentInlet());
 
-				if (solver.HasCd() && P.cdRef > 0.0 && !emptyTunnel)
+				if (solver.HasCd() && cfg.cdRef > 0.0 && !emptyTunnel)
 					std::printf("[ref] Cd(avg) %.4f vs reference %.3f: %+.1f%%   window drift %+.2f%%, spread %.1f%%  %s\n",
-						solver.CdAvg(), P.cdRef, 100.0 * (solver.CdAvg() / P.cdRef - 1.0), 100.0 * solver.CdDrift(), 100.0 * solver.CdSpread(),
+						solver.CdAvg(), cfg.cdRef, 100.0 * (solver.CdAvg() / cfg.cdRef - 1.0), 100.0 * solver.CdDrift(), 100.0 * solver.CdSpread(),
 						(std::fabs(solver.CdDrift()) < 0.005 && solver.CdSpread() < 0.01) ? "converged" : "NOT converged yet - do not read Cd");
 
 				if (!emptyTunnel && !solver.Settled())
@@ -355,7 +381,7 @@ int main()
 						(unsigned long long)solver.stepCount, (unsigned long long)solver.SettleSteps());
 				if (!emptyTunnel && solver.Settled() && solver.HasCd() && solver.CdAvg() < 0.0)
 					std::printf("[Cd] WARNING: mean Cd %.4f is negative after settling - not physical for a bluff body. Check the [Voxelizer] lines (sealed / closed voxels), "
-					            "the [limiter] line, and that the body does not touch the domain walls.\n", solver.CdAvg());
+						"the [limiter] line, and that the body does not touch the domain walls.\n", solver.CdAvg());
 				if (solver.limiterNodes > 0 || solver.limiterPeak > 0)
 					std::printf("[limiter] %d nodes needed the positivity / |u| guard at the last sample (peak %d)%s\n", solver.limiterNodes, solver.limiterPeak,
 						solver.limiterNodes > 0 ? "  - the flow is under-resolved: raise Cs (0.15-0.17), resolution, or lower u_inlet" : "");
@@ -373,7 +399,7 @@ int main()
 					// With the body present the probe sits inside its upstream disturbance and reads low, which would INFLATE a
 					// Cd based on it. The clean reference is an empty-tunnel run (emptyTunnel = true): there it should read ~u_inlet.
 					std::printf(emptyTunnel ? "   (empty tunnel: expect within ~0.5%% of u_inlet)"
-					                        : "   (inside the body's own disturbance - do not rescale Cd with it; use emptyTunnel for the clean value)");
+						: "   (inside the body's own disturbance - do not rescale Cd with it; use emptyTunnel for the clean value)");
 					std::printf("\n");
 				}
 
@@ -474,6 +500,10 @@ int main()
 		glfwPollEvents();
 	}
 
+	if (!outDir.empty() && solver.HasCd()) {          // keep the Cd history of this run next to its log
+		const std::string csv = (outDir / "cd_history.csv").string();
+		std::cout << (solver.SaveHistory(csv) ? "[main] wrote " : "[main] could not write ") << csv << std::endl;
+	}
 	vis.Delete();
 	solver.Delete();
 	lbmGrid.Delete();
