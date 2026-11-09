@@ -52,19 +52,19 @@ public:
     };
 
     // simulation settings (change at runtime)
-    float omega      = 1.6f;    // 1/tau. Plain BGK gets unstable close to 2.0
-    float uInlet     = 0.05f;   // target inlet velocity, lattice units (keep < ~0.1)
-    int   rampSteps  = 2000;    // inlet velocity ramps 0 -> uInlet over this many steps (smootherstep, no kink)
+    float omega = 1.6f;    // 1/tau. Plain BGK gets unstable close to 2.0
+    float uInlet = 0.05f;   // target inlet velocity, lattice units (keep < ~0.1)
+    int   rampSteps = 2000;    // inlet velocity ramps 0 -> uInlet over this many steps (smootherstep, no kink)
     int   collisionMode = 2;    // 0 = BGK, 1 = BGK + Smagorinsky, 2 = regularized + Smagorinsky, 3 = MRT + Smagorinsky (see lbm_step.comp)
     float smagorinskyCs = 0.10f;// Smagorinsky constant (0.1 - 0.17); eddy viscosity ~ Cs^2 |S|. Mode 3 with Cs = 0 is pure MRT
-                                // (no subgrid model); modes 1 and 2 always apply it.
+    // (no subgrid model); modes 1 and 2 always apply it.
 
-    // Acoustic sponge at the inlet and outlet (all collision modes). The inlet / outlet boundaries reflect pressure
-    // waves almost completely, and they would otherwise ring for 1e5 steps, adding large noise to the force.
-    // The layer relaxes the populations toward rho = 1, u = u_inlet with a rate rising quadratically to spongeRate
-    // at the boundary plane. Keep it clear of the body (it is capped at a quarter of the tunnel length). 0 = off.
+// Acoustic sponge at the inlet and outlet (all collision modes). The inlet / outlet boundaries reflect pressure
+// waves almost completely, and they would otherwise ring for 1e5 steps, adding large noise to the force.
+// The layer relaxes the populations toward rho = 1, u = u_inlet with a rate rising quadratically to spongeRate
+// at the boundary plane. Keep it clear of the body (it is capped at a quarter of the tunnel length). 0 = off.
     int   spongeCells = 40;
-    float spongeRate  = 0.10f;
+    float spongeRate = 0.10f;
 
     // MRT ghost-moment relaxation rates (collisionMode 3 only). None of them changes the viscosity (that is omega);
     // they only damp non-hydrodynamic modes. Each must stay in (0, 2). d'Humieres 2002 suggests 1.19 / 1.4 / 1.2 / 1.4 / 1.98;
@@ -75,46 +75,47 @@ public:
     //   mrtRatePi   : fourth-order stress mode
     //   mrtRateM    : third-order m_x, m_y, m_z modes
     float mrtRateBulk = 1.19f;
-    float mrtRateEps  = 1.40f;
-    float mrtRateQ    = 1.20f;
-    float mrtRatePi   = 1.40f;
-    float mrtRateM    = 1.20f;
+    float mrtRateEps = 1.40f;
+    float mrtRateQ = 1.20f;
+    float mrtRatePi = 1.40f;
+    float mrtRateM = 1.20f;
     // true = every Step() sets mrtRateQ = mrtRateM = 8 (2 - omega) / (8 - omega), i.e. the "magic" parameter
     // (1/omega - 1/2)(1/s_q - 1/2) = 3/16, so the bounce-back wall sits at the halfway point whatever the viscosity.
     // Follows omega when you change it at runtime. Only has an effect in collisionMode 3.
-    bool  mrtMagic    = false;
+    bool  mrtMagic = false;
     // Stability guard (see "positivity guard" in lbm_step.comp): |u| is capped at uLimit and nodes that would produce a negative
     // population are pulled toward equilibrium. limiterNodes = nodes corrected in the most recent sampled step, limiterPeak = max so far.
     // If limiterNodes stays > 0 for long the run is not resolved / too viscous-free: raise smagorinskyCs, add resolution or lower u_inlet.
-    float uLimit        = 0.25f;
-    // Cd / Cl / Cs are only reported once this many body lengths of flow have passed over the body (on top of the inlet ramp).
+    float uLimit = 0.25f;
+    // Cd / Cl / Cs are only reported once the inlet ramp is over AND settleSteps more steps have run (the solution has settled).
     // With uniformStart the whole tunnel is suddenly "hit" by the body: the start-up pressure wave and the impulsive-start force give
     // huge swings, including NEGATIVE Cd, for several flow-throughs. Wakes at high Re need ~10-20 body lengths to establish.
-    double settleBodyLengths = 15.0;
+    int settleSteps = -1;     // steps AFTER the inlet ramp until Cd is reported; -1 = automatic (15 body lengths of flow)
     uint64_t SettleSteps() const
     {
-        const double flow = (bodyLength > 0.0 && uInlet > 1e-6f) ? settleBodyLengths * bodyLength / (double)uInlet : 0.0;
-        return (uint64_t)std::max(0, rampSteps) + (uint64_t)flow;
+        const double after = settleSteps >= 0 ? (double)settleSteps
+            : ((bodyLength > 0.0 && uInlet > 1e-6f) ? 15.0 * bodyLength / (double)uInlet : 0.0);
+        return (uint64_t)std::max(0, rampSteps) + (uint64_t)after;
     }
     bool Settled() const { return stepCount >= SettleSteps(); }
-    int   limiterNodes  = 0;
-    int   limiterPeak   = 0;
-    int   slipMask   = 0;       // free-slip domain walls: 1 floor, 2 ceiling, 4 side z=0, 8 side z=NZ-1 (0 = all no-slip)
+    int   limiterNodes = 0;
+    int   limiterPeak = 0;
+    int   slipMask = 0;       // free-slip domain walls: 1 floor, 2 ceiling, 4 side z=0, 8 side z=NZ-1 (0 = all no-slip)
 
     // force measurement
-    double frontalArea     = 0.0;   // lattice cells^2 (set by SetBody, or override)
-    double bodyLength      = 0.0;   // body extent along x in cells (set by SetBody) - used for Re
-    double dEqVolume       = 0.0;   // diameter of the sphere with the same voxel count (set by SetBody), cells
-    double dEqArea         = 0.0;   // diameter of the disc with the same frontal area (set by SetBody), cells
-    int    bodyMin[3]      = { 0, 0, 0 }, bodyMax[3] = { -1, -1, -1 };   // body bounding box (nodes), set by SetBody
-    int    probeX          = -1;    // x plane where the approach velocity is sampled (half a body length upstream)
+    double frontalArea = 0.0;   // lattice cells^2 (set by SetBody, or override)
+    double bodyLength = 0.0;   // body extent along x in cells (set by SetBody) - used for Re
+    double dEqVolume = 0.0;   // diameter of the sphere with the same voxel count (set by SetBody), cells
+    double dEqArea = 0.0;   // diameter of the disc with the same frontal area (set by SetBody), cells
+    int    bodyMin[3] = { 0, 0, 0 }, bodyMax[3] = { -1, -1, -1 };   // body bounding box (nodes), set by SetBody
+    int    probeX = -1;    // x plane where the approach velocity is sampled (half a body length upstream)
     int    measureInterval = 5;     // measure on every n-th Step() call (read-back stalls the GPU briefly)
-    int    avgWindowSteps  = 3000;  // Cd average / spread cover the last this-many lattice steps (not a cumulative mean)
+    int    avgWindowSteps = 3000;  // Cd average / spread cover the last this-many lattice steps (not a cumulative mean)
 
     // set (and kept) by Step() when the force read-back shows a problem - main.cpp pauses on them
-    bool   forceNonFinite  = false;   // some work group's body force was NaN/Inf  -> the field has diverged
+    bool   forceNonFinite = false;   // some work group's body force was NaN/Inf  -> the field has diverged
     bool   forceTagMismatch = false;  // the force dispatch did not execute / the read-back was stale
-    double gpuMsPerStep    = 0.0;     // smoothed GPU time per lattice step (GL timer query)
+    double gpuMsPerStep = 0.0;     // smoothed GPU time per lattice step (GL timer query)
     std::string glErrorText;          // first OpenGL error seen around a measured step ("" = none)
 
     uint64_t stepCount = 0;
@@ -154,8 +155,8 @@ public:
     // startVelocity: the velocity the grid was initialised with, i.e. the u_inlet value that was passed to
     // LBMGrid::Build() (0 = fluid started at rest). It seeds the inlet/outlet plane snapshots consistently.
     bool Init(const LBMGrid& grid, float u_inlet,
-              const std::string& computePath = "shaders/lbm_step.comp",
-              float startVelocity = 0.0f)
+        const std::string& computePath = "lbm_step.comp",
+        float startVelocity = 0.0f)
     {
         using namespace lbm_detail;
         Delete();
@@ -169,8 +170,8 @@ public:
 
         NX = grid.NX; NY = grid.NY; NZ = grid.NZ;
         flagBuf = grid.flagSSBO;
-        fBuf    = grid.fSSBO;
-        uInlet  = u_inlet;
+        fBuf = grid.fSSBO;
+        uInlet = u_inlet;
         stepCount = 0;
         callCounter = 0;
         history.clear();
@@ -186,8 +187,8 @@ public:
         // inlet / outlet plane snapshots: [parity 2][plane 2][direction 19][y*... z*NY+y], initialised to the equilibrium
         // at rho = 1, u = (startVelocity, 0, 0) - the same state gridgen.comp wrote into the populations
         {
-            static const float wts[19] = { 1.f/3, 1.f/18,1.f/18,1.f/18,1.f/18,1.f/18,1.f/18,
-                                           1.f/36,1.f/36,1.f/36,1.f/36,1.f/36,1.f/36,1.f/36,1.f/36,1.f/36,1.f/36,1.f/36,1.f/36 };
+            static const float wts[19] = { 1.f / 3, 1.f / 18,1.f / 18,1.f / 18,1.f / 18,1.f / 18,1.f / 18,
+                                           1.f / 36,1.f / 36,1.f / 36,1.f / 36,1.f / 36,1.f / 36,1.f / 36,1.f / 36,1.f / 36,1.f / 36,1.f / 36,1.f / 36 };
             static const float cxs[19] = { 0, 1,-1, 0,0,0,0, 1,-1,1,-1, 1,-1,1,-1, 0,0,0,0 };
             const float u0 = startVelocity;
             const size_t nyz = (size_t)NY * NZ;
@@ -213,24 +214,24 @@ public:
         locNX = glGetUniformLocation(prog, "NX");
         locNY = glGetUniformLocation(prog, "NY");
         locNZ = glGetUniformLocation(prog, "NZ");
-        locOmega  = glGetUniformLocation(prog, "omega");
+        locOmega = glGetUniformLocation(prog, "omega");
         locUInlet = glGetUniformLocation(prog, "u_inlet");
         locCollision = glGetUniformLocation(prog, "collisionMode");
-        locCs2       = glGetUniformLocation(prog, "smagCs2");
+        locCs2 = glGetUniformLocation(prog, "smagCs2");
         locSpongeCells = glGetUniformLocation(prog, "spongeCells");
-        locSpongeRate  = glGetUniformLocation(prog, "spongeRate");
-        locMrtRates  = glGetUniformLocation(prog, "mrtRates");
-        locMrtRateM  = glGetUniformLocation(prog, "mrtRateM");
-        locULimit    = glGetUniformLocation(prog, "uLimit");
+        locSpongeRate = glGetUniformLocation(prog, "spongeRate");
+        locMrtRates = glGetUniformLocation(prog, "mrtRates");
+        locMrtRateM = glGetUniformLocation(prog, "mrtRateM");
+        locULimit = glGetUniformLocation(prog, "uLimit");
         locParity = glGetUniformLocation(prog, "parity");
         locWriteMacro = glGetUniformLocation(prog, "writeMacro");
-        locForce  = glGetUniformLocation(prog, "computeForce");
-        locTag    = glGetUniformLocation(prog, "stepTag");
-        locSlip   = glGetUniformLocation(prog, "slipMask");
+        locForce = glGetUniformLocation(prog, "computeForce");
+        locTag = glGetUniformLocation(prog, "stepTag");
+        locSlip = glGetUniformLocation(prog, "slipMask");
 
         std::cout << "[LBMSolver] ready (" << NX << "x" << NY << "x" << NZ
-                  << ", omega = " << omega << ", u_inlet = " << uInlet << ")  in-place SoA solver, ~"
-                  << (nNodes * (19 * 4 + 4 + 16)) / (1024 * 1024) << " MB on the GPU\n";
+            << ", omega = " << omega << ", u_inlet = " << uInlet << ")  in-place SoA solver, ~"
+            << (nNodes * (19 * 4 + 4 + 16)) / (1024 * 1024) << " MB on the GPU\n";
         return true;
     }
 
@@ -261,23 +262,23 @@ public:
         const double bbox = bodyLength * (mx[1] - mn[1] + 1) * (mx[2] - mn[2] + 1);
         const double fill = (double)voxels / bbox;
         std::cout << "[LBMSolver] body: " << voxels << " voxels, " << bodyLength << " x "
-                  << (mx[1] - mn[1] + 1) << " x " << (mx[2] - mn[2] + 1) << " cells, frontal area "
-                  << n << " cells^2, fills " << (int)(100.0 * fill) << "% of its bounding box\n";
+            << (mx[1] - mn[1] + 1) << " x " << (mx[2] - mn[2] + 1) << " cells, frontal area "
+            << n << " cells^2, fills " << (int)(100.0 * fill) << "% of its bounding box\n";
         // The voxelizer marks every voxel the surface touches, so the voxel body is a little larger than the mesh and
         // its bounding-box length, volume and frontal area do not agree. For a sphere the three diameters below should be
         // close; a spread above ~3% means Re (bbox length) and Cd (frontal area) are normalised with different sizes.
         const double kPi = 3.14159265358979323846;
         dEqVolume = std::cbrt(6.0 * (double)voxels / kPi);
-        dEqArea   = std::sqrt(4.0 * frontalArea / kPi);
+        dEqArea = std::sqrt(4.0 * frontalArea / kPi);
         std::cout << "[LBMSolver] equivalent diameters (cells): bbox " << bodyLength << ", volume " << dEqVolume
-                  << ", frontal area " << dEqArea << "  (fill is expected in the mid 50s % for a sphere, not 52%)\n";
+            << ", frontal area " << dEqArea << "  (fill is expected in the mid 50s % for a sphere, not 52%)\n";
         const double blockage = frontalArea / ((double)std::max(1, NY - 2) * std::max(1, NZ - 2));
         std::cout << "[LBMSolver] blockage (frontal area / tunnel cross-section) = " << (int)(100.0 * blockage + 0.5) << "%\n";
         if (blockage > 0.05)
             std::cout << "[LBMSolver] WARNING: blockage above 5% - wall effects inflate Cd. Increase VoxelizeParams::side / above.\n";
         if (fill < 0.2)
             std::cout << "[LBMSolver] WARNING: the body looks hollow (a filled car normally fills 35-60% of its box).\n"
-                         "            The mesh is probably not watertight - raise VoxelizeParams::closeRadius or carCells.\n";
+            "            The mesh is probably not watertight - raise VoxelizeParams::closeRadius or carCells.\n";
     }
 
     // Advances the simulation by n lattice time steps.
@@ -457,7 +458,8 @@ public:
         for (size_t k = history.size(); k-- > 0 && history[k].step + 2 * W >= last; ) {
             const double v = history[k].cd;
             if (!std::isfinite(v)) continue;
-            if (history[k].step + W >= last) { s1 += v; ++n1; } else { s0 += v; ++n0; }
+            if (history[k].step + W >= last) { s1 += v; ++n1; }
+            else { s0 += v; ++n0; }
         }
         return (n0 && n1 && s0 != 0.0) ? (s1 / n1) / (s0 / n0) - 1.0 : NAN;
     }
@@ -469,7 +471,7 @@ public:
         f << "step,Fx,Fy,Fz,Cd,Cl,Cs\n";
         for (const auto& s : history)
             f << s.step << ',' << s.force.x << ',' << s.force.y << ',' << s.force.z << ','
-              << s.cd << ',' << s.cl << ',' << s.cs << '\n';
+            << s.cd << ',' << s.cl << ',' << s.cs << '\n';
         return true;
     }
 
@@ -506,11 +508,11 @@ private:
         ForceSample s;
         s.step = stepCount + 1;
         const bool tagOk = acc[3] == (int32_t)(stepCount + 1);
-        const bool bad   = acc[4] > 0;
+        const bool bad = acc[4] > 0;
         limiterNodes = acc[5];
-        limiterPeak  = std::max(limiterPeak, limiterNodes);
+        limiterPeak = std::max(limiterPeak, limiterNodes);
         if (!tagOk) forceTagMismatch = true;
-        if (bad)    forceNonFinite   = true;
+        if (bad)    forceNonFinite = true;
 
         if (!tagOk || bad) {
             // never report a zero or a partial force for a broken sample: record NaN instead
@@ -553,7 +555,7 @@ private:
     int NX = 0, NY = 0, NZ = 0;
     uint64_t callCounter = 0;
     GLint locNX = -1, locNY = -1, locNZ = -1, locOmega = -1, locUInlet = -1,
-          locCollision = -1, locCs2 = -1, locMrtRates = -1, locMrtRateM = -1, locULimit = -1, locSpongeCells = -1, locSpongeRate = -1, locParity = -1, locWriteMacro = -1, locForce = -1, locTag = -1, locSlip = -1;
+        locCollision = -1, locCs2 = -1, locMrtRates = -1, locMrtRateM = -1, locULimit = -1, locSpongeCells = -1, locSpongeRate = -1, locParity = -1, locWriteMacro = -1, locForce = -1, locTag = -1, locSlip = -1;
     GLuint timerQuery = 0;
     bool   timerBusy = false;
     int    timerSteps = 0;

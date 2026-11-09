@@ -35,3 +35,4 @@ cmake-build-*/
 #Misc
 Libraries/
 models/car/car.fbx
+Runs/

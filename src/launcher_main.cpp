@@ -59,7 +59,7 @@ struct App
     std::vector<std::string> pastRuns;
     int  pastIdx = -1;
     bool gotoResults = false;
-    bool autoScroll  = true;
+    bool autoScroll = true;
     bool confirmDelete = false;
     ImGuiTextFilter filter;
 };
@@ -134,11 +134,11 @@ static void loadPresets(App& a, const std::string& keepName = "")
     auto order = [&](const SimConfig& c) {
         for (size_t i = 0; i < builtins.size(); ++i) if (builtins[i].name == c.name) return (int)i;
         return 1000;
-    };
+        };
     std::sort(all.begin(), all.end(), [&](const auto& x, const auto& y) {
         const int ox = order(x.first), oy = order(y.first);
         return ox != oy ? ox < oy : x.first.name < y.first.name;
-    });
+        });
     a.presets.clear(); a.presetPaths.clear();
     for (auto& p : all) { a.presets.push_back(p.first); a.presetPaths.push_back(p.second); }
     int pick = -1;
@@ -351,7 +351,8 @@ static void drawSetup(App& a)
         const auto e = c.estimate();
         ImGui::Text("Re = %.1f   (based on %.0f cells)    tau = %.4f   nu = %.5f    Mach = %.3f", c.Re(), c.bodyCells(), c.tau(), c.nu(), c.Mach());
         ImGui::Text("Grid ~ %lld x %lld x %lld = %.2f M nodes  (~%.2f GB of GPU memory)%s", e.NX, e.NY, e.NZ, e.nodes / 1e6, e.gbytes,
-                    e.coarsened ? "   -> will be coarsened" : "");
+            e.coarsened ? "   -> will be coarsened" : "");
+        ImGui::Text("Cd is reported from step %d  (inlet ramp %d + settle %d)", (c.uniformStart ? 0 : c.rampSteps) + c.settleSteps, c.uniformStart ? 0 : c.rampSteps, c.settleSteps);
         std::error_code ec;
         const fs::path mp = fs::path(c.model).is_absolute() ? fs::path(c.model) : a.root / c.model;
         if (!fs::exists(mp, ec)) warn("model file not found - pick one in the Model section", true);
@@ -448,7 +449,12 @@ static void drawSetup(App& a)
         ImGui::SetNextItemWidth(200); ImGui::SliderInt("Simulation steps per frame", &c.stepsPerFrame, 1, 64);
         ImGui::SetNextItemWidth(200); ImGui::InputInt("Cd averaging window (steps)", &c.avgWindowSteps, 100, 1000);
         c.avgWindowSteps = std::max(100, c.avgWindowSteps);
-        ImGui::SetNextItemWidth(200); ImGui::DragFloat("Settle time (body lengths of flow before Cd is read)", &c.settleBodyLengths, 0.5f, 0.0f, 200.0f, "%.1f");
+        ImGui::SetNextItemWidth(200); ImGui::InputInt("Steps until the solution settles", &c.settleSteps, 500, 5000);
+        c.settleSteps = std::max(0, c.settleSteps);
+        ImGui::SameLine();
+        if (ImGui::Button("Auto (15 body lengths)")) c.settleSteps = c.autoSettleSteps(15.0);
+        ImGui::TextDisabled("Cd, Cl and Cs are not reported or averaged before step %d (inlet ramp %d + settle %d). One body length of flow = %.0f steps; a wake needs ~10-20.",
+            (c.uniformStart ? 0 : c.rampSteps) + c.settleSteps, c.uniformStart ? 0 : c.rampSteps, c.settleSteps, c.stepsPerBodyLength());
         ImGui::SetNextItemWidth(200); ImGui::InputDouble("Reference Cd (0 = none)", &c.cdRef, 0.01, 0.1, "%.3f");
     }
 }
@@ -586,9 +592,9 @@ int main(int argc, char** argv)
     app.exeDir = procrun::selfExeDir().empty() ? fs::current_path() : fs::path(procrun::selfExeDir());
     fs::path startDir = app.exeDir;
     for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--root") startDir = fs::path(argv[i + 1]);
-    app.root      = findRoot(startDir);
+    app.root = findRoot(startDir);
     app.presetDir = app.root / "presets";
-    app.runsDir   = app.root / "runs";
+    app.runsDir = app.root / "runs";
 #ifdef _WIN32
     app.simExe = app.exeDir / "D3Q19LBM.exe";
 #else

@@ -230,7 +230,7 @@ int main(int argc, char** argv)
 		solver.uLimit = cfg.uLimit;
 		solver.spongeCells = cfg.spongeCells;
 		solver.spongeRate = cfg.spongeRate;
-		solver.settleBodyLengths = cfg.settleBodyLengths;
+		solver.settleSteps = cfg.settleSteps;
 		solver.rampSteps = uniformStart ? 0 : cfg.rampSteps;
 		solver.avgWindowSteps = cfg.avgWindowSteps;
 		solver.SetBody(voxels);             // frontal area for Cd / Cl / Cs
