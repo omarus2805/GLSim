@@ -5,6 +5,10 @@
 //                 with live checks (Re, tau, Mach, node count, VRAM, warnings).
 //   Results tab : everything SimGL prints to its console, parsed into live values, a Cd plot and the full log.
 //   Run         : writes runs/<time>_<preset>/config.ini, starts SimGL with --config, keeps log.txt next to it.
+//
+//   Models folder: by default <launcher folder>/models. Change it in the Model section (type a path or use Browse...),
+//                  or start the launcher with  --models <folder>. The choice is remembered in launcher.ini next to
+//                  the launcher executable (nothing is stored while the default is in use).
 // ---------------------------------------------------------------------------
 #include <glad/glad.h>
 #include <imgui.h>
@@ -14,10 +18,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <set>
@@ -28,6 +34,19 @@
 #include "LogParser.h"
 #include "ProcessRunner.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shobjidl.h>
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+#endif
+
 using simcfg::SimConfig;
 namespace fs = std::filesystem;
 
@@ -35,12 +54,14 @@ namespace fs = std::filesystem;
 struct App
 {
     fs::path root, exeDir, simExe, presetDir, runsDir;
+    fs::path modelsDir, settingsFile;                 // models folder (default: <exeDir>/models) and launcher.ini
+    char     modelsDirBuf[1024] = "";                 // text box contents for the models folder
 
     std::vector<SimConfig> presets;
     std::vector<fs::path>  presetPaths;
     int       presetIdx = -1;
     SimConfig cfg, loadedCfg;
-    std::vector<std::string> models;
+    std::vector<std::string> models;                  // model files found under modelsDir, relative to modelsDir
     char   newName[128] = "my preset";
     double targetRe = 20.0;
 
@@ -73,21 +94,69 @@ static void setStatus(App& a, const std::string& s, bool error = false)
 // ------------------------------------------------------------------ files
 static fs::path findRoot(const fs::path& start)
 {
+    // The project root is the folder that holds "shaders". The models folder is configurable now, so it is not required here.
     fs::path d = start;
     for (int i = 0; i < 7 && !d.empty(); ++i) {
         std::error_code ec;
-        if (fs::exists(d / "shaders", ec) && fs::exists(d / "models", ec)) return d;
+        if (fs::exists(d / "shaders", ec)) return d;
         if (!d.has_parent_path() || d.parent_path() == d) break;
         d = d.parent_path();
     }
     std::error_code ec;
     fs::path cwd = fs::current_path(ec);
     for (int i = 0; i < 4 && !cwd.empty(); ++i) {
-        if (fs::exists(cwd / "shaders", ec) && fs::exists(cwd / "models", ec)) return cwd;
+        if (fs::exists(cwd / "shaders", ec)) return cwd;
         if (cwd.parent_path() == cwd) break;
         cwd = cwd.parent_path();
     }
     return start;
+}
+
+// ---- models folder ------------------------------------------------------
+// Default: "models" next to the launcher executable. If that does not exist but the project root has one, use that instead.
+static fs::path defaultModelsDir(const App& a)
+{
+    std::error_code ec;
+    const fs::path next = a.exeDir / "models";
+    if (!fs::exists(next, ec) && fs::exists(a.root / "models", ec)) return a.root / "models";
+    return next;
+}
+
+// Text typed or pasted by the user -> clean absolute folder path (relative paths are taken relative to the launcher folder).
+static fs::path normalizeDir(const App& a, std::string text)
+{
+    text = simcfg::trim(text);
+    if (text.size() >= 2 && text.front() == '"' && text.back() == '"') text = simcfg::trim(text.substr(1, text.size() - 2));
+    if (text.empty()) return fs::path();
+    fs::path p(text);
+    if (p.is_relative()) p = a.exeDir / p;
+    p = p.lexically_normal();
+    if (!p.has_filename() && p.has_parent_path()) p = p.parent_path();     // drop a trailing slash
+    return p;
+}
+
+static std::string readSetting(const fs::path& file, const std::string& key)
+{
+    std::ifstream f(file);
+    std::string line;
+    while (f && std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        if (simcfg::trim(line.substr(0, eq)) == key) return simcfg::trim(line.substr(eq + 1));
+    }
+    return std::string();
+}
+
+static void persistModelsDir(App& a)
+{
+    std::error_code ec;
+    if (a.modelsDir.lexically_normal() == defaultModelsDir(a).lexically_normal()) {   // default in use: keep no setting
+        fs::remove(a.settingsFile, ec);
+        return;
+    }
+    std::ofstream f(a.settingsFile, std::ios::trunc);
+    if (f) f << "models_dir=" << a.modelsDir.generic_string() << '\n';
 }
 
 static void scanModels(App& a)
@@ -95,17 +164,78 @@ static void scanModels(App& a)
     static const std::set<std::string> ext = { ".fbx", ".obj", ".gltf", ".glb", ".dae", ".stl", ".ply", ".3ds", ".blend" };
     a.models.clear();
     std::error_code ec;
-    const fs::path dir = a.root / "models";
-    if (!fs::exists(dir, ec)) return;
+    const fs::path dir = a.modelsDir;
+    if (dir.empty() || !fs::is_directory(dir, ec)) return;
     for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec)) {
         if (ec) break;
         if (!it->is_regular_file(ec)) continue;
         std::string e = it->path().extension().string();
         std::transform(e.begin(), e.end(), e.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
-        if (ext.count(e)) a.models.push_back(fs::relative(it->path(), a.root, ec).generic_string());
+        if (ext.count(e)) a.models.push_back(fs::relative(it->path(), dir, ec).generic_string());
     }
     std::sort(a.models.begin(), a.models.end());
 }
+
+// Sets the models folder (empty path = default), refreshes the model list and optionally remembers the choice.
+static void setModelsDir(App& a, const fs::path& dir, bool persist)
+{
+    a.modelsDir = dir.empty() ? defaultModelsDir(a) : dir;
+    std::snprintf(a.modelsDirBuf, sizeof(a.modelsDirBuf), "%s", a.modelsDir.string().c_str());
+    scanModels(a);
+    if (persist) persistModelsDir(a);
+}
+
+static void reportModelsDir(App& a)
+{
+    std::error_code ec;
+    if (!fs::is_directory(a.modelsDir, ec)) setStatus(a, "models folder does not exist: " + a.modelsDir.string(), true);
+    else setStatus(a, "models folder: " + a.modelsDir.string() + "  (" + std::to_string(a.models.size()) + " model file(s))");
+}
+
+// Where a model setting really points to. Absolute paths are used as they are; relative ones are looked up in the models
+// folder, then in the project root (old presets say "models/car.fbx"), then by bare file name in the models folder.
+static fs::path resolveModel(const App& a, const std::string& model)
+{
+    std::error_code ec;
+    const fs::path m(model);
+    if (m.empty()) return fs::path();
+    if (m.is_absolute()) return m;
+    const fs::path cands[] = { a.modelsDir / m, a.root / m, a.modelsDir / m.filename() };
+    for (const auto& c : cands) if (fs::exists(c, ec)) return c;
+    return a.modelsDir / m;
+}
+
+#ifdef _WIN32
+// Native "pick a folder" dialog.
+static bool browseForFolder(const fs::path& initial, fs::path& out)
+{
+    bool ok = false;
+    const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg)))) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        dlg->SetTitle(L"Select the models folder");
+        std::error_code ec;
+        if (!initial.empty() && fs::is_directory(initial, ec)) {
+            IShellItem* init = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_PPV_ARGS(&init)))) { dlg->SetFolder(init); init->Release(); }
+        }
+        if (SUCCEEDED(dlg->Show(GetActiveWindow()))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item))) {
+                PWSTR p = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) { out = fs::path(p); CoTaskMemFree(p); ok = true; }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    }
+    if (SUCCEEDED(hrInit)) CoUninitialize();
+    return ok;
+}
+#endif
 
 static void selectPreset(App& a, int i)
 {
@@ -187,8 +317,8 @@ static bool startRun(App& a)
     if (a.proc.running()) { setStatus(a, "a simulation is already running", true); return false; }
     const SimConfig& c = a.cfg;
     std::error_code ec;
-    const fs::path mp = fs::path(c.model).is_absolute() ? fs::path(c.model) : a.root / c.model;
-    if (!fs::exists(mp, ec)) { setStatus(a, "model not found: " + mp.string(), true); return false; }
+    const fs::path mp = resolveModel(a, c.model);
+    if (mp.empty() || !fs::exists(mp, ec)) { setStatus(a, "model not found: " + mp.string() + "  (models folder: " + a.modelsDir.string() + ")", true); return false; }
     if (!fs::exists(a.simExe, ec)) { setStatus(a, "SimGL executable not found next to the launcher: " + a.simExe.string(), true); return false; }
     const fs::path shaders = a.root / "shaders";
     if (!fs::exists(shaders, ec)) { setStatus(a, "shaders folder not found: " + shaders.string(), true); return false; }
@@ -199,7 +329,11 @@ static bool startRun(App& a)
     const std::string runName = std::string(stamp) + "_" + simcfg::sanitizeFileName(c.name);
     a.runDir = a.runsDir / runName;
     fs::create_directories(a.runDir, ec);
-    if (!c.save(a.runDir / "config.ini")) { setStatus(a, "cannot write " + (a.runDir / "config.ini").string(), true); return false; }
+
+    // SimGL gets the full path of the model, so it does not matter where the models folder is.
+    SimConfig runCfg = c;
+    runCfg.model = mp.generic_string();
+    if (!runCfg.save(a.runDir / "config.ini")) { setStatus(a, "cannot write " + (a.runDir / "config.ini").string(), true); return false; }
 
     clearResults(a);
     a.logFile.close();
@@ -212,6 +346,7 @@ static bool startRun(App& a)
     a.runActive = true;
     a.gotoResults = true;
     addLogLine(a, "[launcher] started " + a.simExe.filename().string() + " with preset \"" + c.name + "\"  (run folder: " + a.runDir.string() + ")", true);
+    addLogLine(a, "[launcher] model: " + mp.string(), true);
     setStatus(a, "running: " + c.name);
     return true;
 }
@@ -354,8 +489,8 @@ static void drawSetup(App& a)
             e.coarsened ? "   -> will be coarsened" : "");
         ImGui::Text("Cd is reported from step %d  (inlet ramp %d + settle %d)", (c.uniformStart ? 0 : c.rampSteps) + c.settleSteps, c.uniformStart ? 0 : c.rampSteps, c.settleSteps);
         std::error_code ec;
-        const fs::path mp = fs::path(c.model).is_absolute() ? fs::path(c.model) : a.root / c.model;
-        if (!fs::exists(mp, ec)) warn("model file not found - pick one in the Model section", true);
+        const fs::path mp = resolveModel(a, c.model);
+        if (mp.empty() || !fs::exists(mp, ec)) warn("model file not found - pick one in the Model section (or fix the models folder)", true);
         if (c.collision == 0 && c.omega > 1.9f) warn("plain BGK this close to omega = 2 diverges; use a regularized or MRT collision", true);
         else if (c.omega > 1.97f) warn("omega above 1.97: very low viscosity, expect the [limiter] line to be active (raise Cs or the resolution)", false);
         if (c.Mach() > 0.15) warn("Mach number above 0.15: compressibility errors grow, lower u_inlet", false);
@@ -368,8 +503,36 @@ static void drawSetup(App& a)
     // ---------------- model
     ImGui::SeparatorText("Model");
     {
+        // ---- models folder (type a path, press Enter or click away; Browse... opens a folder dialog on Windows)
+        ImGui::SetNextItemWidth(460);
+        ImGui::InputText("Models folder", a.modelsDirBuf, sizeof(a.modelsDirBuf));
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            setModelsDir(a, normalizeDir(a, a.modelsDirBuf), true);     // empty text = back to the default
+            reportModelsDir(a);
+        }
+#ifdef _WIN32
+        ImGui::SameLine();
+        if (ImGui::Button("Browse...")) {
+            fs::path picked;
+            if (browseForFolder(a.modelsDir, picked)) { setModelsDir(a, picked, true); reportModelsDir(a); }
+        }
+#endif
+        ImGui::SameLine();
+        if (ImGui::Button("Default")) { setModelsDir(a, fs::path(), true); reportModelsDir(a); }
+        {
+            std::error_code ec;
+            if (!fs::is_directory(a.modelsDir, ec)) warn("this folder does not exist", true);
+        }
+
+        // ---- model file inside that folder
+        const fs::path resolved = resolveModel(a, c.model);
+        std::string curRel = c.model;                           // what the combo compares against
+        {
+            const fs::path rel = resolved.lexically_relative(a.modelsDir);
+            if (!rel.empty() && rel.begin()->string() != "..") curRel = rel.generic_string();
+        }
         int cur = -1;
-        for (int i = 0; i < (int)a.models.size(); ++i) if (a.models[i] == c.model) cur = i;
+        for (int i = 0; i < (int)a.models.size(); ++i) if (a.models[i] == curRel) cur = i;
         const std::string label = cur >= 0 ? a.models[cur] : (c.model + "   (not in the models folder)");
         ImGui::SetNextItemWidth(460);
         if (ImGui::BeginCombo("Model file", label.c_str())) {
@@ -377,12 +540,13 @@ static void drawSetup(App& a)
             ImGui::EndCombo();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Rescan")) scanModels(a);
-        if (a.models.empty()) ImGui::TextDisabled("no model files found under %s", (a.root / "models").string().c_str());
+        if (ImGui::Button("Rescan")) { scanModels(a); reportModelsDir(a); }
+        if (a.models.empty()) ImGui::TextDisabled("no model files found under %s", a.modelsDir.string().c_str());
         float r[3] = { c.rotX, c.rotY, c.rotZ };
         ImGui::SetNextItemWidth(360);
         if (ImGui::DragFloat3("Rotation x/y/z (deg)", r, 0.5f, -360.0f, 360.0f, "%.1f")) { c.rotX = r[0]; c.rotY = r[1]; c.rotZ = r[2]; }
         ImGui::TextDisabled("The flow runs along +x. The domain is sized from the model's bounds, so scale does not matter.");
+        ImGui::TextDisabled("Model paths are looked up in the models folder first, then relative to the project root.");
     }
 
     // ---------------- domain
@@ -591,10 +755,15 @@ int main(int argc, char** argv)
     App app;
     app.exeDir = procrun::selfExeDir().empty() ? fs::current_path() : fs::path(procrun::selfExeDir());
     fs::path startDir = app.exeDir;
-    for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--root") startDir = fs::path(argv[i + 1]);
+    std::string modelsArg;                                            // --models <folder> overrides the saved setting for this session
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--root") startDir = fs::path(argv[i + 1]);
+        else if (std::string(argv[i]) == "--models") modelsArg = argv[i + 1];
+    }
     app.root = findRoot(startDir);
     app.presetDir = app.root / "presets";
     app.runsDir = app.root / "runs";
+    app.settingsFile = app.exeDir / "launcher.ini";
 #ifdef _WIN32
     app.simExe = app.exeDir / "D3Q19LBM.exe";
 #else
@@ -631,10 +800,19 @@ int main(int argc, char** argv)
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330");
 
+    // models folder: --models argument, else the saved setting, else <launcher folder>/models
+    {
+        fs::path md;
+        if (!modelsArg.empty()) md = normalizeDir(app, modelsArg);
+        else {
+            const std::string saved = readSetting(app.settingsFile, "models_dir");
+            if (!saved.empty()) md = normalizeDir(app, saved);
+        }
+        setModelsDir(app, md, false);
+    }
     loadPresets(app);
-    scanModels(app);
     scanRuns(app);
-    setStatus(app, "project root: " + app.root.string());
+    setStatus(app, "project root: " + app.root.string() + "   |   models folder: " + app.modelsDir.string());
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
