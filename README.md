@@ -101,7 +101,7 @@ The launcher writes a new `config.ini` file each time you start a run. Here are 
 
 ## License
 
-There is no license file in this repo right now. You should ask the owner about licensing before you use this code in a public or paid project.
+MIT License 
 
 ## Acknowledgments
 
