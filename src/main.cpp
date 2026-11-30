@@ -241,7 +241,7 @@ int main(int argc, char** argv)
 		solver.settleSteps = cfg.settleSteps;
 		solver.rampSteps = uniformStart ? 0 : cfg.rampSteps;
 		solver.avgWindowSteps = cfg.avgWindowSteps;
-		solver.SetBody(voxels);             // frontal area for Cd / Cl / Cs
+		solver.setbody(voxels);             // frontal area for Cd / Cl / Cs
 		if (!vis.Init(lbmGrid, voxels, solver.macroSSBO, uInlet, 400, 600, "shaders/particles.comp"))
 			std::cout << "Visualizer could not be started (is shaders/particles.comp there?)" << std::endl;
 		};
