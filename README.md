@@ -4,7 +4,7 @@
 * **D3Q19 LBM Solver** – In place "AA" streaming along with multiple collision modes like BGK, Smagorisky, regularized and MRT.
 * **3D Model Support** – Supports 3D mesh loading via Assimp.
 * **Real-Time Visualization** – Color mapped slice planes for speed, vorticity and pressure.
-* **Aerodynamic Coefficients** – Evaulates drag, lift and side-force.
+* **Aerodynamic Coefficients** – Evaluates drag, lift and side-force.
 * **GUI Launcher** – Dear ImGui launcher for tweaking all simulation settings and supports custom presets.
 
 ## Dependencies
@@ -28,7 +28,7 @@
 
 ## Building
 
-1. **Install `vcpkg**` (skip this if you already have it):
+1. **Install `vcpkg`** (skip this if you already have it):
 
 ```bash
    git clone https://github.com/microsoft/vcpkg.git
