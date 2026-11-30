@@ -24,11 +24,15 @@ namespace fs = std::filesystem;
 const unsigned int width = 800;
 const unsigned int height = 800;
 
-// Usage:  SimGL [--config run.ini] [--root <project dir>] [--out <results dir>]
-// The launcher (SimLauncher) starts this program with those arguments. Without arguments the built-in "sphere Re~20" preset is run.
+// Launcher entry point:
+//   SimGL [--config run.ini] [--root <project dir>] [--out <results dir>]
+// The launcher passes those arguments. If it doesn't, we fall back to the built-in
+// "sphere Re~20" preset, which is also the quickest way to check that the build still works.
 int main(int argc, char** argv)
 {
-	std::setvbuf(stdout, nullptr, _IONBF, 0);       // the launcher reads our output through a pipe: never hold lines back
+	// stdout is piped into the launcher. Without this it gets fully buffered, and the launcher
+	// sees nothing until the process exits - which looks exactly like a hang.
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
 
 	// ---- run configuration ----
 	fs::path cfgPath, rootDir, outDir;
@@ -43,9 +47,9 @@ int main(int argc, char** argv)
 		std::cout << "[SIM] cannot read the config file " << cfgPath.string() << std::endl;
 		return -1;
 	}
-	// Project root = the folder holding models/ and shaders/. Found by searching upward from the working directory (Visual Studio starts
-	// the program in the project folder) and from the executable, unless the launcher passed --root. Everything (shaders, models, results)
-	// is then resolved relative to it, so the program works wherever it is started from.
+	// Project root is the folder that has both models/ and shaders/. Visual Studio starts us in the
+	// project folder, explorer/double-click starts us somewhere else, so search upward from cwd first
+	// and from the exe folder second. Everything below is resolved relative to this root.
 	if (rootDir.empty()) rootDir = simcfg::findProjectRoot(fs::current_path());
 	if (rootDir.empty() && argc > 0) rootDir = simcfg::findProjectRoot(fs::absolute(fs::path(argv[0])).parent_path());
 	if (rootDir.empty()) {
@@ -79,20 +83,20 @@ int main(int argc, char** argv)
 	gladLoadGL();
 	glViewport(0, 0, width, height);
 
-	// Generates Shader object using shaders default.vert and default.frag
+	// Textured car pass.
 	Shader shaderProgram("shaders/default.vert", "shaders/default.frag");
 
-	// Overlay shader used for wireframe and points (solid color)
+	// Solid-colour overlay for the wireframe and the vertex points.
 	Shader overlayShader("shaders/overlay.vert", "shaders/overlay.frag");
 
-	// Shader that draws the lattice lines straight from the GPU flag buffer
+	// Lattice lines. These read the GPU flag buffer directly instead of rebuilding geometry on the CPU.
 	Shader gridShader("shaders/gridlines.vert", "shaders/gridlines.frag");
 
-	// Slice plane (speed / pressure / vorticity) and tracer particles
+	// Slice plane (speed / pressure / vorticity) and tracer particles.
 	Shader sliceShader("shaders/slice.vert", "shaders/slice.frag");
 	Shader particleShader("shaders/particles.vert", "shaders/particles.frag");
 
-	// Take care of all the light related things
+	// One light is enough here; we are looking at a car in a tunnel, not doing product renders.
 	glm::vec4 lightColor = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f);
 	glm::vec3 lightPos = glm::vec3(0.5f, 0.5f, 0.5f);
 
@@ -103,12 +107,13 @@ int main(int argc, char** argv)
 	glEnable(GL_DEPTH_TEST);
 	Camera camera(width, height, glm::vec3(0.0f, 0.5f, 3.0f));
 
-	// Allow setting point size in vertex shader
+	// Needed by the particle shader for tracer point size.
 	glEnable(GL_PROGRAM_POINT_SIZE);
-	// Optional: make lines a bit thicker
+	// Drivers still honour this even though core profile deprecated wide lines.
 	glLineWidth(1.5f);
 
-	// Model: path from the config, relative to the project root (models/...)
+	// Model path comes from the preset. Relative paths are relative to the project root,
+	// so "models/car.obj" works no matter where the process was started.
 	fs::path fullPath = fs::path(cfg.model).is_absolute() ? fs::path(cfg.model) : rootDir / cfg.model;
 	fullPath = fullPath.make_preferred();
 	{
@@ -137,18 +142,18 @@ int main(int argc, char** argv)
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-	// Model matrix (moved out of the loop so the voxelizer uses the same transform)
+	// Keep this outside the render loop. The voxelizer has to use exactly the same transform as the
+	// draw pass, otherwise the flow field ends up visually detached from the car mesh.
 	glm::mat4 modelMatrix = glm::rotate(glm::mat4(1.0f), glm::radians(cfg.rotZ), glm::vec3(0.0f, 0.0f, 1.0f))
 		* glm::rotate(glm::mat4(1.0f), glm::radians(cfg.rotY), glm::vec3(0.0f, 1.0f, 0.0f))
 		* glm::rotate(glm::mat4(1.0f), glm::radians(cfg.rotX), glm::vec3(1.0f, 0.0f, 0.0f));
 
 	// ------------------------------------------------------------------
-	// GPU-Accelerated LBM Grid Build
-	//   1. Voxelize the car mesh on the GPU using geometry shaders -> solid mask
-	//   2. Dispatch gridgen.comp -> flags + equilibrium populations on the GPU
+	// GPU LBM setup:
+	//   1. Voxelize the car mesh with geometry shaders -> solid mask.
+	//   2. gridgen.comp turns that mask into lattice flags + equilibrium populations.
 	// ------------------------------------------------------------------
-	// ------------------------------------------------------------------
-	// RUN SETTINGS come from the config file (presets/*.preset, edited in SimLauncher). Nothing to change in the code.
+	// All run settings live in the preset file. The shader paths are the only things hardcoded here.
 	// ------------------------------------------------------------------
 	GPUVoxelizeParams voxParams;
 	voxParams.carCells = cfg.carCells;
@@ -157,45 +162,47 @@ int main(int argc, char** argv)
 	voxParams.side = cfg.side;
 	voxParams.above = cfg.above;
 	voxParams.groundGapCells = cfg.groundGap;
-	voxParams.vertPath = "shaders/voxelize.vert";      // the compute / voxelizer shaders are read directly by path
+	voxParams.vertPath = "shaders/voxelize.vert";
 	voxParams.geomPath = "shaders/voxelize.geom";
 	voxParams.fragPath = "shaders/voxelize.frag";
 
-	// GPU memory budget for the flow solver. The in-place solver needs about 96 B per node
-	// (populations 76 + flags 4 + moments 16); the grid is coarsened automatically if it would not fit.
+	// VRAM budget for the flow solver. The in-place solver is roughly 96 B/node
+	// (76 populations + 4 flags + 16 moments). We divide by 115 instead of 96 to leave headroom
+	// for the voxelizer's temporary texture, tracers and the framebuffer.
 	// Rough guide: 4096 MB -> ~35M nodes, 8192 MB -> ~70M, 16384 MB -> ~140M.
-	// Keep ~25% of your VRAM free for rendering, the voxelizer's temporary texture and the tracers.
 	const size_t vramBudgetMB = (size_t)cfg.vramBudgetMB;
 	voxParams.maxNodes = (size_t)((double)vramBudgetMB * 1.0e6 / 115.0);
 
 	VoxelResult voxels = voxelizeModelGPU(model, modelMatrix, voxParams);
 
-	// Fill the inside of the body (cabin, engine bay) when the mesh has holes and the flood fill could not seal it: leaked flow in there
-	// puts forces on inner walls that do not belong to the car's drag. Prints 0 for a sphere or a watertight body.
+	// Non-watertight meshes (cabin, engine bay, wheel wells) leave "fluid" cells inside the body.
+	// Flow then leaks through the body and every force reading is suspect. For a sphere this prints 0.
 	const bool sealBodyCavities = cfg.sealCavities;
 	if (voxels.valid() && sealBodyCavities) {
 		const size_t sealed = fillShadowedCavities(voxels.mask, voxels.NX, voxels.NY, voxels.NZ);
 		std::cout << "[Voxelizer] sealed " << sealed << " fluid voxels inside the body (open along no axis)\n";
 	}
 
-	// Close one-cell slots in the voxelised body (grilles, panel gaps, wheel arches): a single fluid cell between two bounce-back
-	// walls cannot carry a resolved flow and is a common origin of negative populations at high Re. Prints 0 for a sphere.
+	// Close one-cell slots in the voxelized body (grilles, panel gaps, wheel arches). A single fluid
+	// cell between two bounce-back walls cannot carry a resolved flow and is a common source of
+	// negative populations at high Re. Prints 0 for a sphere.
 	const int closeGapPasses = cfg.closeGapPasses;      // 0 = off; 1 closes 1-cell slots, 2 also 2-cell slots
 	if (voxels.valid() && closeGapPasses > 0) {
 		const size_t added = closeThinFluidGaps(voxels.mask, voxels.NX, voxels.NY, voxels.NZ, closeGapPasses);
 		std::cout << "[Voxelizer] closed " << added << " fluid voxels inside thin slots of the body\n";
 	}
 
-	// Lattice-unit inlet velocity (keep well below ~0.1 for low Mach number)
+	// Lattice-unit inlet velocity. Keep well below ~0.1 or the low-Mach assumption starts lying.
 	const float uInlet = cfg.uInlet;
 
-	// true  = the whole tunnel starts in uniform flow at uInlet and the inlet is NOT ramped. Starting at rest and ramping
-	//         the inlet has to accelerate the whole column of fluid, which launches a pressure wave that rings between
-	//         inlet and outlet (period ~ 4 NX / c_s steps) and swamps Cd. false = old behaviour (rest + smootherstep ramp).
+	// true  = start the whole tunnel in uniform flow at uInlet and do not ramp the inlet. Starting at rest
+	//         and ramping means accelerating the entire fluid column, which launches a pressure wave
+	//         that rings between inlet and outlet and swamps Cd.
+	// false = old behaviour: start at rest and smootherstep-ramp the inlet.
 	const bool uniformStart = cfg.uniformStart;
 
-	// true = build the SAME tunnel without the body. Use it once to read the clean approach velocity
-	// ([approach] line) that the body would see; Cd is meaningless in this mode.
+	// true = same tunnel geometry, but with the body removed. Use it once to read the clean approach
+	// velocity from the [approach] line. Cd is meaningless in this mode.
 	const bool emptyTunnel = cfg.emptyTunnel;
 
 	// Free-slip domain walls (bit mask): 1 floor, 2 ceiling, 4 side z=0, 8 side z=NZ-1; 0 = all no-slip.
@@ -208,7 +215,8 @@ int main(int argc, char** argv)
 	LBMSolver      solver;
 	LBMVisualizer  vis;
 
-	// (Re)builds grid flags + equilibrium populations, then the solver and visualizer on top of them.
+	// Rebuilds grid flags + equilibrium populations, then the solver and visualizer on top of them.
+	// Used at startup and by R.
 	auto buildSimulation = [&]() {
 		vis.Delete();
 		solver.Delete();
@@ -233,13 +241,13 @@ int main(int argc, char** argv)
 		solver.settleSteps = cfg.settleSteps;
 		solver.rampSteps = uniformStart ? 0 : cfg.rampSteps;
 		solver.avgWindowSteps = cfg.avgWindowSteps;
-		solver.SetBody(voxels);             // frontal area for Cd / Cl / Cs
+		solver.setbody(voxels);             // frontal area for Cd / Cl / Cs
 		if (!vis.Init(lbmGrid, voxels, solver.macroSSBO, uInlet, 400, 600, "shaders/particles.comp"))
 			std::cout << "Visualizer could not be started (is shaders/particles.comp there?)" << std::endl;
 		};
 	buildSimulation();
 
-	lbmGrid.visible = false;            // the slice + tracers replace the lattice lines (G toggles them)
+	lbmGrid.visible = false;            // slice + tracers are the default view; G brings the lattice lines back
 
 	bool showModel = true;
 	bool paused = false;
@@ -271,6 +279,7 @@ int main(int argc, char** argv)
 		deltaTime = currentFrame - lastFrame;
 		lastFrame = currentFrame;
 
+		// Don't let a debugger pause or a window drag turn one frame into a huge dt.
 		if (deltaTime > 0.25f) {
 			deltaTime = 0.25f;
 		}
@@ -321,13 +330,15 @@ int main(int argc, char** argv)
 			if (paused && keyHit(GLFW_KEY_N)) n = 1;
 			if (n > 0 && solver.Ready()) {
 				solver.Step(n);
-				// tracers advance by a fixed amount per frame (independent of steps/frame)
+				// Tracers move by a fixed amount per frame, independent of steps/frame, so they don't
+				// suddenly teleport when you change the simulation speed.
 				if (vis.showParticles)
 					vis.UpdateParticles(vis.tracerSpeed * (float)n / (float)stepsPerFrame, solver.CurrentInlet());
 			}
 		}
 
-		// a bad force read-back is a hard stop (never a silent zero): pause and say exactly what is wrong
+		// A bad force read-back is a hard stop. Do not silently turn it into zero - that hides a diverged
+		// run and makes the Cd numbers look plausible when they are not.
 		if ((solver.forceNonFinite || solver.forceTagMismatch) && !paused) {
 			paused = true;
 			const LBMSolver::Health hl = solver.CheckHealth();
@@ -341,7 +352,7 @@ int main(int argc, char** argv)
 			std::printf("\n[SIM] Press R to restart.\n");
 		}
 
-		// window title: status line (+ Cd once the inlet ramp is over) and a console report every 2 s
+		// Window title: status line, plus Cd once the inlet ramp is done. Console report every 2 s.
 		if (currentFrame - lastTitleTime > 0.5) {
 			const double rate = (double)(solver.stepCount - lastTitleSteps) / (currentFrame - lastTitleTime);
 			char cdText[128];
@@ -358,7 +369,7 @@ int main(int argc, char** argv)
 			lastTitleTime = currentFrame;
 			lastTitleSteps = solver.stepCount;
 
-			// console report + divergence check every 2 s
+			// Console report + divergence check every 2 s.
 			if (solver.Ready() && currentFrame - lastReportTime > 2.0) {
 				lastReportTime = currentFrame;
 				const LBMSolver::Health hl = solver.CheckHealth();
@@ -396,8 +407,8 @@ int main(int argc, char** argv)
 
 				if (hl.uProbe > 0.0) {
 					std::printf("[approach] u at x = %d (upstream of the body) = %.4f = %.2f x u_inlet", solver.probeX, hl.uProbe, hl.uProbe / solver.uInlet);
-					// With the body present the probe sits inside its upstream disturbance and reads low, which would INFLATE a
-					// Cd based on it. The clean reference is an empty-tunnel run (emptyTunnel = true): there it should read ~u_inlet.
+					// With the body present the probe sits inside its upstream disturbance and reads low.
+					// Using that to rescale Cd would inflate it. The clean reference is an empty-tunnel run.
 					std::printf(emptyTunnel ? "   (empty tunnel: expect within ~0.5%% of u_inlet)"
 						: "   (inside the body's own disturbance - do not rescale Cd with it; use emptyTunnel for the clean value)");
 					std::printf("\n");
