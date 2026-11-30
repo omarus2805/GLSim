@@ -47,9 +47,7 @@ int main(int argc, char** argv)
 		std::cout << "[SIM] cannot read the config file " << cfgPath.string() << std::endl;
 		return -1;
 	}
-	// Project root is the folder that has both models/ and shaders/. Visual Studio starts us in the
-	// project folder, explorer/double-click starts us somewhere else, so search upward from cwd first
-	// and from the exe folder second. Everything below is resolved relative to this root.
+
 	if (rootDir.empty()) rootDir = simcfg::findProjectRoot(fs::current_path());
 	if (rootDir.empty() && argc > 0) rootDir = simcfg::findProjectRoot(fs::absolute(fs::path(argv[0])).parent_path());
 	if (rootDir.empty()) {
