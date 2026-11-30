@@ -9,7 +9,7 @@
 
 ## Dependencies
 
-We need `vcpkg` to install the libraries:
+`vcpkg` is required to install the libraries:
 
 | Library | Purpose |
 | --- | --- |
