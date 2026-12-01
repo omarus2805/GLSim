@@ -12,7 +12,9 @@
 //
 // Buffers stay alive on the GPU after Build(), so your solver can reuse them:
 //   grid.flagSSBO (binding 1, 4 B/node), grid.fSSBO (binding 2, 76 B/node: the in-place,
-//   struct-of-arrays population array f[direction * nNodes + node]).
+//   struct-of-arrays population array f[direction * nNodes + node]), grid.interiorSSBO (binding 8,
+//   1 bit/node: "not solid and all 18 neighbours inside the domain and not solid", built by classify.comp
+//   right after gridgen.comp; lets lbm_step.comp skip its per-link classification for most nodes).
 //   The solid mask (binding 0) is only needed to generate the flags and is freed again.
 // ---------------------------------------------------------------------------
 #pragma once
@@ -98,7 +100,7 @@ public:
     glm::mat4 gridToWorld = glm::mat4(1.0f);
 
     // GPU buffers (bindings match gridgen.comp / lbm_step.comp)
-    GLuint solidSSBO = 0, flagSSBO = 0, fSSBO = 0;
+    GLuint solidSSBO = 0, flagSSBO = 0, fSSBO = 0, interiorSSBO = 0;
 
     // display settings (change at runtime)
     bool  visible       = true;
@@ -111,7 +113,8 @@ public:
     // ------------------------------------------------------------------
     bool Build(const VoxelResult& vox, float u_inlet,
                const std::string& computeShaderPath = "shaders/gridgen.comp",
-               bool printStats = true)
+               bool printStats = true,
+               const std::string& classifyShaderPath = "shaders/classify.comp")
     {
         using namespace lbm_detail;
         if (!vox.valid()) { std::cerr << "[LBMGrid] empty voxel result\n"; return false; }
@@ -137,6 +140,9 @@ public:
 
         GLuint prog = buildComputeProgram(computeShaderPath);
         if (!prog) return false;
+        GLuint classProg = buildComputeProgram(classifyShaderPath);      // interior-node mask for the solver's fast path
+        if (!classProg) { glDeleteProgram(prog); return false; }
+        const size_t nWords = (nNodes + 31) / 32;                        // 1 bit per node
 
         Delete();
         NX = vox.NX; NY = vox.NY; NZ = vox.NZ;
@@ -160,6 +166,21 @@ public:
         glDeleteBuffers(1, &solidSSBO);                     // the mask has done its job (saves 4 B/node)
         solidSSBO = 0;
 
+        {   // interior-node bitset: needs the final flags (gridgen has finished, see the barrier above).
+            // Every word is written by exactly one thread, so the buffer needs no clearing.
+            interiorSSBO = createSSBO(8, nWords * sizeof(uint32_t));
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, flagSSBO);
+            glUseProgram(classProg);
+            setInt(classProg, "NX", NX);
+            setInt(classProg, "NY", NY);
+            setInt(classProg, "NZ", NZ);
+            setInt(classProg, "nNodes", (int)nNodes);
+            glDispatchCompute((GLuint)((nWords + 127) / 128), 1, 1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+            glDeleteProgram(classProg);
+            glUseProgram(0);
+        }
+
         if (printStats) {                                   // one-time read-back to check the result
             std::vector<uint32_t> flags(nNodes);
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, flagSSBO);
@@ -167,11 +188,26 @@ public:
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
             size_t cnt[4] = {0, 0, 0, 0};
             for (uint32_t f : flags) if (f < 4) ++cnt[f];
+
+            std::vector<uint32_t> words(nWords);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, interiorSSBO);
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)(nWords * sizeof(uint32_t)), words.data());
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+            size_t nInterior = 0;
+            for (uint32_t w : words) {                       // popcount
+                w = w - ((w >> 1) & 0x55555555u);
+                w = (w & 0x33333333u) + ((w >> 2) & 0x33333333u);
+                nInterior += (((w + (w >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;
+            }
+            const size_t nLive = cnt[0] + cnt[1] + cnt[2];
             std::cout << "[LBMGrid] " << NX << "x" << NY << "x" << NZ << " built on GPU (dx = " << vox.dx
                       << "): fluid=" << cnt[0] << " inlet=" << cnt[1]
                       << " outlet=" << cnt[2] << " solid=" << cnt[3] << '\n'
                       << "[LBMGrid] GPU memory: " << (nNodes * (19 * sizeof(float) + sizeof(uint32_t))) / (1024 * 1024)
-                      << " MB (populations + flags; the solver adds 16 B/node for the moments)\n";
+                      << " MB (populations + flags; the solver adds 16 B/node for the moments)\n"
+                      << "[LBMGrid] interior nodes (solver fast path): " << nInterior << " of " << nLive << " non-solid ("
+                      << (nLive ? (int)(1000.0 * nInterior / nLive + 0.5) / 10.0 : 0.0) << "%), mask "
+                      << (nWords * sizeof(uint32_t)) / 1024 << " KB\n";
         }
 
         glGenVertexArrays(1, &vao);                         // core profile needs a VAO even with no attributes
@@ -210,9 +246,9 @@ public:
 
     void Delete()
     {
-        GLuint bufs[3] = {solidSSBO, flagSSBO, fSSBO};
+        GLuint bufs[4] = {solidSSBO, flagSSBO, fSSBO, interiorSSBO};
         for (GLuint b : bufs) if (b) glDeleteBuffers(1, &b);
-        solidSSBO = flagSSBO = fSSBO = 0;
+        solidSSBO = flagSSBO = fSSBO = interiorSSBO = 0;
         if (vao) { glDeleteVertexArrays(1, &vao); vao = 0; }
         vertexCount = 0;
         NX = NY = NZ = 0;
