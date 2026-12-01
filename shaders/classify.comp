@@ -1,0 +1,66 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Interior-node classification for lbm_step.comp. Runs ONCE after gridgen.comp (the flags must be final).
+//
+// A node is "interior" when it is not solid and all 18 lattice neighbours x - c_i are inside the domain and not
+// solid. For such a node lbm_step.comp needs no link classification at all: nothing is reflected at read time,
+// there is no body link (no force) and every population is pushed to a fluid node. Because the D3Q19 velocity set is
+// symmetric (c <-> -c), "all x - c_i are fluid" also means "all x + c_i are fluid".
+// Inlet / outlet nodes are never interior (they have neighbours outside the domain).
+//
+// Output: one bit per node, bit (node & 31) of word (node >> 5). One thread builds one whole 32-node word, so there
+// are no atomics and the buffer needs no clearing. Cost: N / 8 bytes.
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 128) in;
+
+uniform int NX;
+uniform int NY;
+uniform int NZ;
+uniform int nNodes;
+
+layout(std430, binding = 1) readonly  buffer FlagBuffer     { uint flags[];        };
+layout(std430, binding = 8) writeonly buffer InteriorBuffer { uint interiorBits[]; };
+
+const uint SOLID = 3u;
+
+const ivec3 c[19] = ivec3[19](
+    ivec3( 0,  0,  0),
+    ivec3( 1,  0,  0), ivec3(-1,  0,  0),
+    ivec3( 0,  1,  0), ivec3( 0, -1,  0),
+    ivec3( 0,  0,  1), ivec3( 0,  0, -1),
+    ivec3( 1,  1,  0), ivec3(-1, -1,  0),
+    ivec3( 1, -1,  0), ivec3(-1,  1,  0),
+    ivec3( 1,  0,  1), ivec3(-1,  0, -1),
+    ivec3( 1,  0, -1), ivec3(-1,  0,  1),
+    ivec3( 0,  1,  1), ivec3( 0, -1, -1),
+    ivec3( 0,  1, -1), ivec3( 0, -1,  1)
+);
+
+void main()
+{
+    const int nWords = (nNodes + 31) / 32;
+    const int w = int(gl_GlobalInvocationID.x);
+    if (w >= nWords) return;
+
+    const ivec3 dims = ivec3(NX, NY, NZ);
+    uint bits = 0u;
+    for (int b = 0; b < 32; ++b) {
+        const int node = w * 32 + b;
+        if (node >= nNodes) break;
+        if (flags[node] == SOLID) continue;
+
+        const ivec3 p = ivec3(node % NX, (node / NX) % NY, node / (NX * NY));
+        bool ok = true;
+        for (int i = 1; i < 19 && ok; ++i) {
+            const ivec3 q = p - c[i];
+            if (any(lessThan(q, ivec3(0))) || any(greaterThanEqual(q, dims)))
+                ok = false;                                                   // outside the domain
+            else if (flags[(q.z * NY + q.y) * NX + q.x] == SOLID)
+                ok = false;                                                   // solid neighbour (wall or body)
+        }
+        if (ok) bits |= 1u << uint(b);
+    }
+    interiorBits[w] = bits;
+}

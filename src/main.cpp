@@ -25,7 +25,8 @@ const unsigned int width = 800;
 const unsigned int height = 800;
 
 // Launcher entry point:
-//   SimGL [--config run.ini] [--root <project dir>] [--out <results dir>]
+//   SimGL [--config run.ini] [--root <project dir>] [--out <results dir>] [--no-viz]
+// --no-viz starts with the flow visualizer (slice + tracers) off and not even allocated; F switches it on later.
 // The launcher passes those arguments. If it doesn't, we fall back to the built-in
 // "sphere Re~20" preset, which is also the quickest way to check that the build still works.
 int main(int argc, char** argv)
@@ -36,18 +37,22 @@ int main(int argc, char** argv)
 
 	// ---- run configuration ----
 	fs::path cfgPath, rootDir, outDir;
+	bool noViz = false;
 	for (int i = 1; i < argc; ++i) {
 		const std::string a = argv[i];
 		if (a == "--config" && i + 1 < argc) cfgPath = argv[++i];
 		else if (a == "--root" && i + 1 < argc) rootDir = argv[++i];
 		else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
+		else if (a == "--no-viz") noViz = true;
 	}
 	simcfg::SimConfig cfg = simcfg::builtinPresets()[1];
 	if (!cfgPath.empty() && !simcfg::SimConfig::load(cfgPath, cfg)) {
 		std::cout << "[SIM] cannot read the config file " << cfgPath.string() << std::endl;
 		return -1;
 	}
-
+	// Project root is the folder that has both models/ and shaders/. Visual Studio starts us in the
+	// project folder, explorer/double-click starts us somewhere else, so search upward from cwd first
+	// and from the exe folder second. Everything below is resolved relative to this root.
 	if (rootDir.empty()) rootDir = simcfg::findProjectRoot(fs::current_path());
 	if (rootDir.empty() && argc > 0) rootDir = simcfg::findProjectRoot(fs::absolute(fs::path(argv[0])).parent_path());
 	if (rootDir.empty()) {
@@ -213,10 +218,20 @@ int main(int argc, char** argv)
 	LBMSolver      solver;
 	LBMVisualizer  vis;
 
+	// Master switch for the flow visualizer (F). Off = the tracers are not advected and neither the tracers nor the slice
+	// are drawn. The visualizer is only allocated once it is wanted, so --no-viz also saves its GPU memory and start-up scan.
+	bool vizEnabled = !noViz;
+	bool visInited = false;
+	auto startVis = [&]() {
+		visInited = vis.Init(lbmGrid, voxels, solver.macroSSBO, uInlet, 400, 600, "shaders/particles.comp");
+		if (!visInited) std::cout << "Visualizer could not be started (is shaders/particles.comp there?)" << std::endl;
+		};
+
 	// Rebuilds grid flags + equilibrium populations, then the solver and visualizer on top of them.
 	// Used at startup and by R.
 	auto buildSimulation = [&]() {
 		vis.Delete();
+		visInited = false;
 		solver.Delete();
 		VoxelResult gridVox = voxels;
 		if (emptyTunnel) std::fill(gridVox.mask.begin(), gridVox.mask.end(), 0u);
@@ -240,8 +255,7 @@ int main(int argc, char** argv)
 		solver.rampSteps = uniformStart ? 0 : cfg.rampSteps;
 		solver.avgWindowSteps = cfg.avgWindowSteps;
 		solver.setbody(voxels);             // frontal area for Cd / Cl / Cs
-		if (!vis.Init(lbmGrid, voxels, solver.macroSSBO, uInlet, 400, 600, "shaders/particles.comp"))
-			std::cout << "Visualizer could not be started (is shaders/particles.comp there?)" << std::endl;
+		if (vizEnabled) startVis();
 		};
 	buildSimulation();
 
@@ -285,7 +299,7 @@ int main(int argc, char** argv)
 		// Controls
 		//   G grid lines | I interior lines | [ ] line stride | M show/hide car
 		//   P pause | N single step (paused) | R restart simulation
-		//   V field (speed/pressure/vorticity) | C slice on/off | X slice axis | , . move slice
+		//   F flow visualizer on/off (master switch) | V field (speed/pressure/vorticity) | C slice on/off | X slice axis | , . move slice
 		//   T tracers on/off | PageUp/PageDown steps per frame | - = omega | O cycle collision (BGK, BGK+Smag, regularized, MRT) | B sponge on/off | K save Cd history (cd_history.csv)
 		if (keyHit(GLFW_KEY_G))             lbmGrid.visible = !lbmGrid.visible;
 		if (keyHit(GLFW_KEY_I))             lbmGrid.showInterior = !lbmGrid.showInterior;
@@ -295,16 +309,21 @@ int main(int argc, char** argv)
 
 		if (keyHit(GLFW_KEY_P))             paused = !paused;
 		if (keyHit(GLFW_KEY_R))             buildSimulation();
-		if (keyHit(GLFW_KEY_V))             vis.CycleField();
-		if (keyHit(GLFW_KEY_C))             vis.showSlice = !vis.showSlice;
-		if (keyHit(GLFW_KEY_X))             vis.CycleAxis();
-		if (keyHit(GLFW_KEY_T))             vis.showParticles = !vis.showParticles;   // off = tracers are neither drawn nor simulated
+		if (keyHit(GLFW_KEY_F)) {
+			vizEnabled = !vizEnabled;
+			if (vizEnabled && !visInited && solver.Ready()) startVis();   // first use after --no-viz
+			std::cout << "[main] flow visualizer " << (vizEnabled ? "on" : "off") << std::endl;
+		}
+		if (keyHit(GLFW_KEY_V) && vizEnabled)  vis.CycleField();
+		if (keyHit(GLFW_KEY_C) && vizEnabled)  vis.showSlice = !vis.showSlice;
+		if (keyHit(GLFW_KEY_X) && vizEnabled)  vis.CycleAxis();
+		if (keyHit(GLFW_KEY_T) && vizEnabled)  vis.showParticles = !vis.showParticles;   // off = tracers are neither drawn nor simulated
 		if (keyHit(GLFW_KEY_K)) {
 			const std::string csv = (outDir.empty() ? fs::path("cd_history.csv") : outDir / "cd_history.csv").string();
 			std::cout << (solver.SaveHistory(csv) ? "[main] wrote " : "[main] could not write ") << csv << "\n";
 		}
-		if (keyHeld(GLFW_KEY_COMMA))        vis.MoveSlice(-1);
-		if (keyHeld(GLFW_KEY_PERIOD))       vis.MoveSlice(+1);
+		if (vizEnabled && keyHeld(GLFW_KEY_COMMA))   vis.MoveSlice(-1);
+		if (vizEnabled && keyHeld(GLFW_KEY_PERIOD))  vis.MoveSlice(+1);
 		if (keyHit(GLFW_KEY_PAGE_UP))       stepsPerFrame = std::min(64, stepsPerFrame + 1);
 		if (keyHit(GLFW_KEY_PAGE_DOWN))     stepsPerFrame = std::max(1, stepsPerFrame - 1);
 		if (keyHit(GLFW_KEY_EQUAL))         solver.omega = std::min(solver.collisionMode > 0 ? 1.99f : 1.95f, solver.omega + 0.05f);
@@ -330,7 +349,7 @@ int main(int argc, char** argv)
 				solver.Step(n);
 				// Tracers move by a fixed amount per frame, independent of steps/frame, so they don't
 				// suddenly teleport when you change the simulation speed.
-				if (vis.showParticles)
+				if (vizEnabled && visInited && vis.showParticles)
 					vis.UpdateParticles(vis.tracerSpeed * (float)n / (float)stepsPerFrame, solver.CurrentInlet());
 			}
 		}
@@ -362,7 +381,7 @@ int main(int argc, char** argv)
 			std::snprintf(title, sizeof(title),
 				"SimGL | step %llu (%.0f/s) | %s | omega %.2f | %s | %d steps/frame | %s%s",
 				(unsigned long long)solver.stepCount, rate, cdText, solver.omega, LBMSolver::CollisionName(solver.collisionMode), stepsPerFrame,
-				LBMVisualizer::FieldName(vis.field), paused ? " | PAUSED" : "");
+				vizEnabled ? LBMVisualizer::FieldName(vis.field) : "viz off", paused ? " | PAUSED" : "");
 			glfwSetWindowTitle(window, title);
 			lastTitleTime = currentFrame;
 			lastTitleSteps = solver.stepCount;
@@ -495,8 +514,10 @@ int main(int argc, char** argv)
 		}
 
 		// --- LBM flow visualisation: slice plane + tracers ---
-		vis.DrawParticles(particleShader, camera);   // opaque tracers first ...
-		vis.DrawSlice(sliceShader, camera);          // ... then the translucent slice blends over them
+		if (vizEnabled && visInited) {
+			vis.DrawParticles(particleShader, camera);   // opaque tracers first ...
+			vis.DrawSlice(sliceShader, camera);          // ... then the translucent slice blends over them
+		}
 
 		// --- LBM grid lines pass ---
 		lbmGrid.Draw(gridShader, camera);

@@ -12,6 +12,7 @@
 /* Buffers
     flags  : binding 1  (owned by LBMGrid)
     f      : binding 2 (AA streaming)
+    interior : binding 8  1 bit/node "interior node" mask (owned by LBMGrid, built by classify.comp); fast path in lbm_step.comp
     bc     : binding 3 
     macro  : binding 4  vec4(rho, ux, uy, uz) per node (owned by the solver)
     force  : binding 6  3 x int32 fixed-point force accumulator (owned by the solver)
@@ -148,6 +149,10 @@ public:
             std::cerr << "[LBMSolver] LBMGrid has not been built\n";
             return false;
         }
+        if (!grid.interiorSSBO) {
+            std::cerr << "[LBMSolver] LBMGrid has no interior-node mask (is shaders/classify.comp there, and is LBMGrid.h up to date?)\n";
+            return false;
+        }
 
         prog = buildComputeProgram(computePath); //False if lbm_step.comp is not read or compiled
         if (!prog) return false;
@@ -155,6 +160,7 @@ public:
         NX = grid.NX; NY = grid.NY; NZ = grid.NZ;
         flagBuf = grid.flagSSBO;
         fBuf = grid.fSSBO;
+        interiorBuf = grid.interiorSSBO;
         uInlet = u_inlet;
         stepCount = 0;
         callCounter = 0;
@@ -305,6 +311,7 @@ public:
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, bcSSBO);        
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, macroSSBO);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, forceSSBO);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, interiorBuf);
 
         // work group is 32 x 4 x 2 (x-runs of 32 nodes -> coalesced access in the SoA layout)
         const GLuint gx = (GLuint)((NX + 31) / 32);
@@ -458,7 +465,7 @@ public:
         if (timerQuery) { glDeleteQueries(1, &timerQuery); timerQuery = 0; }
         timerBusy = false;
         prog = 0; macroSSBO = 0; forceSSBO = 0; bcSSBO = 0;
-        fBuf = flagBuf = 0;
+        fBuf = flagBuf = interiorBuf = 0;
         stepCount = 0;
     }
 
@@ -522,7 +529,7 @@ private:
     std::vector<float> cpu_macro;
     double lastUProbe = 0.0;
     GLuint prog = 0, forceSSBO = 0;
-    GLuint fBuf = 0, flagBuf = 0, bcSSBO = 0;
+    GLuint fBuf = 0, flagBuf = 0, bcSSBO = 0, interiorBuf = 0;
     int NX = 0, NY = 0, NZ = 0;
     uint64_t callCounter = 0;
     GLint locNX = -1, locNY = -1, locNZ = -1, locOmega = -1, locUInlet = -1,

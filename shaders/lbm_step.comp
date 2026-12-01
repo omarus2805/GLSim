@@ -50,6 +50,12 @@
 //   force  : momentum exchange on body links, reduced per work group (see forceAcc).
 //
 // Flags: 0u fluid, 1u inlet, 2u outlet, 3u solid. Population index: s * nNodes + node.
+//
+// Interior fast path: classify.comp (run once after gridgen.comp) marks every node that is not solid and whose 18
+//   neighbours are all inside the domain and not solid (binding 8, one bit per node). Such a node has no reflected
+//   link, no body link and pushes to 18 fluid nodes, so it skips the per-link classification (about 38 flag reads) and
+//   uses compile-time population indices. Boundary nodes (walls, body, inlet, outlet and their neighbours) take the
+//   general path. Both paths run the same collision code, so the results are bit-identical.
 // ---------------------------------------------------------------------------
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 2) in;
@@ -115,6 +121,7 @@ layout(std430, binding = 3)           buffer BcBuffer    { float bc[];     };   
 layout(std430, binding = 4) writeonly buffer MacroBuffer { vec4  macro[];  };   // (rho, ux, uy, uz)
 // forceAcc[0..2] = fixed-point force, [3] = step tag, [4] = number of work groups whose force was NaN/Inf
 layout(std430, binding = 6)           buffer ForceBuffer { int   forceAcc[8]; };
+layout(std430, binding = 8) readonly  buffer InteriorBuffer { uint interiorBits[]; };   // 1 bit per node, see classify.comp
 
 const float FORCE_SCALE = 1048576.0;   // 2^20, must match LBMSolver.h
 shared vec3 sh_force[256];             // 32*4*2 work group
@@ -126,6 +133,10 @@ int nodeOf(ivec3 p) { return (p.z * NY + p.y) * NX + p.x; }
 int fi(int s, int node) { return s * gN + node; }
 // snapshot slot: parity buffer (0/1), plane (0 = x=1 for the inlet, 1 = x=NX-2 for the outlet), direction, (y,z) index
 int bcIndex(int par, int plane, int s, int yz) { return ((par * 2 + plane) * 19 + s) * gNYZ + yz; }
+
+bool isInterior(int node) { return ((interiorBits[node >> 5] >> uint(node & 31)) & 1u) != 0u; }
+// linear node-index offset of the lattice vector c[i] (valid for nodes whose neighbours are all inside the domain)
+int  linkOffset(int i) { return (c[i].z * NY + c[i].y) * NX + c[i].x; }
 
 bool inDomain(ivec3 p) { return all(greaterThanEqual(p, ivec3(0))) && all(lessThan(p, ivec3(NX, NY, NZ))); }
 bool fluidAt(ivec3 p)  { return inDomain(p) && flags[nodeOf(p)] != SOLID; }
@@ -242,18 +253,21 @@ void processNode(ivec3 gid, out vec3 force)
     if (flag == SOLID) return;
 
     // ---- classify the 18 links ------------------------------------------------------------
+    // Interior nodes (see classify.comp) skip this: fromSolid = bodyBit = 0, every target is fluid, no free-slip links.
     // fromSolid bit i : neighbour x - c_i is solid or outside the domain (reflection at read time)
     // bodyBit   bit i : ... and it is the car body (no-slip, counted in the force)
     // toFluid   bit i : target x + c_i is a fluid-type node (population is pushed there)
-    // Q[i]            : which post-collision population is stored for a solid link i
+    // mirYBit/mirZBit : link i is reflected specularly in y / z (free-slip wall). Neither bit set = no-slip, the
+    //                   reversed population op[i] is stored. (This replaces a runtime-indexed Q[19] array, which forced
+    //                   post[] out of registers; the store below now only uses constant population indices.)
+    const bool interior = isInterior(node);
     ivec3 dims = ivec3(NX, NY, NZ);
-    uint fromSolid = 0u, bodyBit = 0u, toFluid = 0u;
-    int  Q[19];
+    uint fromSolid = 0u, bodyBit = 0u, toFluid = 0u, mirYBit = 0u, mirZBit = 0u;
+    if (!interior)
     for (int i = 0; i < 19; ++i) {
         ivec3 nbr = gid - c[i];
         bool outside = any(lessThan(nbr, ivec3(0))) || any(greaterThanEqual(nbr, dims));
         bool solidN  = !outside && (flags[nodeOf(nbr)] == SOLID);
-        Q[i] = op[i];                                              // no-slip: reversed population
         if (outside || solidN) {
             fromSolid |= 1u << uint(i);
             if (!outside) {
@@ -268,9 +282,9 @@ void processNode(ivec3 gid, out vec3 force)
                     bool sY = (nbr.y == 0 && (slipMask & 1) != 0) || (nbr.y == NY - 1 && (slipMask & 2) != 0);
                     bool sZ = (nbr.z == 0 && (slipMask & 4) != 0) || (nbr.z == NZ - 1 && (slipMask & 8) != 0);
                     if ((tY || tZ) && (!tY || sY) && (!tZ || sZ)) {
-                        if (tY && tZ) Q[i] = mirY[mirZ[i]];
-                        else if (tY)  Q[i] = mirY[i];
-                        else          Q[i] = mirZ[i];
+                        if (tY && tZ) { mirYBit |= 1u << uint(i); mirZBit |= 1u << uint(i); }
+                        else if (tY)    mirYBit |= 1u << uint(i);
+                        else            mirZBit |= 1u << uint(i);
                     }
                 }
             }
@@ -338,6 +352,11 @@ void processNode(ivec3 gid, out vec3 force)
             for (int i = 0; i < 19; ++i)
                 fs[i] = f[fi(i, node)];
         }
+        else if (interior) {
+            // all 18 upstream neighbours are fluid: no reflection, no node-index / bounds computation
+            for (int i = 0; i < 19; ++i)
+                fs[i] = f[fi(op[i], node - linkOffset(i))];
+        }
         else {
             for (int i = 0; i < 19; ++i) {
                 if ((fromSolid & (1u << uint(i))) != 0u)
@@ -348,9 +367,10 @@ void processNode(ivec3 gid, out vec3 force)
         }
 
         // momentum exchange on body links: fs[i] is the population that was heading into the body
-        for (int i = 0; i < 19; ++i)
-            if ((bodyBit & (1u << uint(i))) != 0u)
-                force += 2.0 * (fs[i] - w[op[i]]) * vec3(c[op[i]]);
+        if (bodyBit != 0u)
+            for (int i = 0; i < 19; ++i)
+                if ((bodyBit & (1u << uint(i))) != 0u)
+                    force += 2.0 * (fs[i] - w[op[i]]) * vec3(c[op[i]]);
 
         float rho = 0.0;
         for (int i = 0; i < 19; ++i) rho += fs[i];
@@ -450,17 +470,36 @@ void processNode(ivec3 gid, out vec3 force)
     // ---- store ----------------------------------------------------------------------------
     if (parity == 0) {
         // local: slot i receives the population that will arrive as "i" next step
-        for (int i = 0; i < 19; ++i)
-            f[fi(i, node)] = post[((fromSolid & (1u << uint(i))) != 0u) ? Q[i] : op[i]];
+        if (interior) {
+            for (int i = 0; i < 19; ++i)
+                f[fi(i, node)] = post[op[i]];
+        }
+        else {
+            for (int i = 0; i < 19; ++i) {
+                // op[i] for no-slip / fluid links, the specular partner for free-slip links (constant indices, select by value)
+                const uint mY = (mirYBit >> uint(i)) & 1u, mZ = (mirZBit >> uint(i)) & 1u;
+                f[fi(i, node)] = (mY == 0u) ? ((mZ == 0u) ? post[op[i]]   : post[mirZ[i]])
+                                            : ((mZ == 0u) ? post[mirY[i]] : post[mirY[mirZ[i]]]);
+            }
+        }
     }
     else {
         // neighbour: push to the downstream nodes, and keep the reflected populations for solid links
-        for (int j = 0; j < 19; ++j)
-            if ((toFluid & (1u << uint(j))) != 0u)
-                f[fi(j, nodeOf(gid + c[j]))] = post[j];
-        for (int i = 0; i < 19; ++i)
-            if ((fromSolid & (1u << uint(i))) != 0u)
-                f[fi(i, node)] = post[Q[i]];
+        if (interior) {
+            for (int j = 0; j < 19; ++j)
+                f[fi(j, node + linkOffset(j))] = post[j];
+        }
+        else {
+            for (int j = 0; j < 19; ++j)
+                if ((toFluid & (1u << uint(j))) != 0u)
+                    f[fi(j, nodeOf(gid + c[j]))] = post[j];
+            for (int i = 0; i < 19; ++i)
+                if ((fromSolid & (1u << uint(i))) != 0u) {
+                    const uint mY = (mirYBit >> uint(i)) & 1u, mZ = (mirZBit >> uint(i)) & 1u;
+                    f[fi(i, node)] = (mY == 0u) ? ((mZ == 0u) ? post[op[i]]   : post[mirZ[i]])
+                                                : ((mZ == 0u) ? post[mirY[i]] : post[mirY[mirZ[i]]]);
+                }
+        }
     }
 
     // ---- boundary-plane snapshots for the next step ----------------------------------------
